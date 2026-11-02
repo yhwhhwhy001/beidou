@@ -21830,3 +21830,35 @@ registry 跑 demo 那条同样的核对：阈值等于分位数、pit、`vol_tar
 demo 的 profile、registry、证据都不动，demo 循环不需要重启。mainnet 仍启动不了，剩下的拒绝是：没有 `governance/MAINNET_ENABLED`、
 没有 mainnet 凭据与权益上限、缺第二告警通道或 dead-man URL（M7 的硬门）。`daily_loss_pause` −5% 在本报告的 `book_guards` 里，
 按预登记第 9 节只盯不改。
+
+## 2026-11-02 · demo 恢复 #71 与夜间新入池数据漏同步修复
+
+操作者在本会话要求排查并修复运行异常，随后选择「先恢复运行，保留当前研究证据」。
+成员表、研究证据指针与试验账本未改；成员表落后 15 天的告警继续保留。
+
+已核实的停机链：demo 在 10-30T06:04:12Z 连续第 12 次连接失败后触发 breaker，最后错误为
+`ConnectTimeout`，按既有规则以 0 退出，launchd 不再拉起。paper-l3 同期也有连接错误，公共行情
+时间接口在错误栈中。当前对公共行情及 demo 时间接口，以直连和本机代理各复测三次，12/12 返回 200；
+这证明当前链路可达，不足以将历史故障进一步归因到 ISP、DNS 或代理上游。
+
+本会话执行 `launchctl kickstart gui/501/com.beidou.live`，恢复的是原有 demo 服务：
+
+- PID 59142；`restarts` 70 → 71；`restarted_at` 为 2026-11-02T04:05:20Z。
+- 重启前两个构造测试文件共 19 项通过；启动 evidence 与 dataset blocking 均为空。
+- 磁盘与停机前 construction 同为 `0a82ff40868dab5a249627154e06cd2ddc97f582d14b9cc1357ce1adda4e29a7`，
+  registry 同为 `56e317fe2ea6`；业务源码 mtime 早于新进程启动时刻，本次只改夜间脚本和测试。
+- 启动对账完成。04:05:30Z 心跳为 SKIPPED：距收盘 330.5s，超过 90.2s 窗口，未补做迟到再平衡。
+  停机期间 69 个漏周期如实追加；未清除历史 ERROR。
+- 恢复后 `live status --check --max-age-seconds 4000` 退出码 0。下一完整策略周期为 05:00Z，
+  此处不把启动心跳当作该周期已通过的证据。
+
+夜间任务的独立缺陷：11-01 刷新池时 QUSDT 入池，但刷新在唯一一次同步之后，小时归档还停在
+10-27T16:00Z。脚本现于池刷新前后各作一次增量同步：前一次保留旧池退出记录，后一次覆盖新池，
+再做现货映射与状态检查。回归测试先复现漏掉新成员，再验证新成员、两侧退出记录与失败退出码。
+本次另将 QUSDT 补齐到 11-02T03:00Z，新增 131 根小时线。
+
+验证：完整非网络测试 3320 passed（191.24s），ruff 格式与检查通过，mypy 159 个源文件通过，
+`/bin/bash -n deploy/run_data.sh` 通过。
+
+同日 08:49Z 复核：恢复后 05:00、06:00、07:00、08:00Z 四个小时周期均产出记录，最新心跳
+为 08:00:36Z / OK，construction `0a82ff40868d`、registry `56e317fe2ea6` 与恢复时相同。

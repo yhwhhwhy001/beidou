@@ -3,8 +3,8 @@
 #
 # The audit found the parquet store sixteen hours stale with one live pool member missing entirely, and
 # nothing scheduled to refresh it.  Research therefore validated on data that stopped before the book it
-# was validating started trading.  This job closes that: klines and funding for the current pool, then a
-# pool refresh so `universe.json` and the store agree.  It touches no account and places no orders.
+# was validating started trading.  This job syncs klines and funding on both sides of the pool refresh
+# so new members and leavers are covered that night.  It touches no account and places no orders.
 #
 # `data spot` joined it on 2026-09-09, and the reason is the same one with the feed changed.  DL-D5
 # shipped the store, the mapping, the contract and the `basis` leaf, and nothing ever RAN the ingest:
@@ -16,8 +16,8 @@
 # is every symbol the kline store holds (880 here against `data sync`'s 32 volume-ranked candidates), and
 # 362 of 528 perpetuals have a spot leg, so the FIRST run backfills from `history_start` (2021-01) and
 # takes hours; every run after it is one REST tail per mapped symbol.  Narrow it with `--symbols` or
-# pre-run it by hand if that does not fit the window.  It is placed after `data sync` because it maps
-# what the perp store holds, and before `pool refresh` because neither reads the other's output.
+# pre-run it by hand if that does not fit the window.  It follows the refreshed pool's `data sync`
+# because it maps what the perpetual store holds, including that night's entrants.
 set -uo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SUPPORT="$HOME/Library/Application Support/beidou"
@@ -48,12 +48,18 @@ if [ -d "$REPO/.beidou/live-mainnet" ]; then
 fi
 echo "[$(stamp)] data sync"
 "$BEIDOU" data sync || { echo "[$(stamp)] FAIL data sync"; fail=1; }
+# Sync both sides of the refresh.  The first pass retains the old pool's leavers; the second catches
+# entrants below the 24h candidate cut, before spot mapping and status read the refreshed pool.
+# QUSDT entered on 2026-11-01 after the only sync and was left with bars ending five days earlier.
+# This is an incremental tail pass, not a second historical download.
+echo "[$(stamp)] pool refresh"
+"$BEIDOU" data pool refresh || { echo "[$(stamp)] FAIL pool refresh"; fail=1; }
+echo "[$(stamp)] data sync refreshed pool"
+"$BEIDOU" data sync || { echo "[$(stamp)] FAIL data sync refreshed pool"; fail=1; }
 echo "[$(stamp)] data spot"
 "$BEIDOU" data spot || { echo "[$(stamp)] FAIL data spot"; fail=1; }
 echo "[$(stamp)] data metrics"
 "$BEIDOU" data metrics || { echo "[$(stamp)] FAIL data metrics"; fail=1; }
-echo "[$(stamp)] pool refresh"
-"$BEIDOU" data pool refresh || { echo "[$(stamp)] FAIL pool refresh"; fail=1; }
 echo "[$(stamp)] status"
 "$BEIDOU" data status || true
 #
@@ -88,7 +94,7 @@ echo "[$(stamp)] status"
 # 09-10 rule stands - a feed belongs here when something reads it on a schedule - and the count was
 # wrong.  Scoped to that reader: with no arguments the command takes every symbol the snapshot store
 # holds, each from its own watermark.  The 205-symbol pit ingest stays a research run by hand.  Placed
-# before `pool refresh` for no reason but grouping: it reads the snapshot store, which neither touches.
+# with the other feeds: it reads the snapshot store, which the pool refresh does not touch.
 #
 # 2026-09-28 (WP-P4): the tests that read `.beidou/` itself - fixtures compared with the archive they
 # were cut from, assertions against the loop's own record.  Each skips where that is absent, which is
