@@ -13,6 +13,7 @@ symbols handed to `sync_klines` is what is asserted.
 
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -120,3 +121,43 @@ def test_an_unreadable_pool_file_warns_and_still_syncs_the_ranking(tmp_path: Pat
     result = _sync(tmp_path)
     assert "universe.json unreadable, pool names not added" in result.output
     assert synced == ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
+
+
+@pytest.mark.parametrize("refresh_fails", [False, True])
+def test_the_nightly_job_syncs_new_members_and_leavers_before_reporting(refresh_fails: bool) -> None:
+    """QUSDT entered after the nightly sync and stayed five days stale until the next run."""
+    script = Path(__file__).resolve().parents[2] / "deploy" / "run_data.sh"
+    calls = "\n".join(
+        line for line in script.read_text(encoding="utf-8").splitlines() if line.startswith('"$BEIDOU" data ')
+    )
+    stub = """
+set -uo pipefail
+BEIDOU=fake_beidou
+fail=0
+pool='BTCUSDT OLDUSDT'
+left='PREVIOUSUSDT'
+synced=''
+stamp() { echo test; }
+fake_beidou() {
+    case "$2" in
+        pool)
+            if [ "$REFRESH_FAILS" = 1 ]; then return 1; fi
+            pool='BTCUSDT QUSDT'
+            left='OLDUSDT'
+            ;;
+        sync) synced="$synced $pool $left" ;;
+        status) echo "synced: $synced" ;;
+    esac
+}
+"""
+    result = subprocess.run(
+        ["/bin/bash", "-c", stub + f"\nREFRESH_FAILS={int(refresh_fails)}\n" + calls + '\nexit "$fail"'],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == int(refresh_fails), result.stderr
+    assert "BTCUSDT" in result.stdout and "OLDUSDT" in result.stdout
+    assert "PREVIOUSUSDT" in result.stdout, "refresh must not discard the previous pool's exit history"
+    if not refresh_fails:
+        assert "QUSDT" in result.stdout, "the new member must be synced in the night it enters"
