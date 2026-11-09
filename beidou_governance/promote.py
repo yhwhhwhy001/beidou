@@ -196,3 +196,51 @@ def closed(log: Sequence[Transaction]) -> bool:
             return False
         previous = transaction.after_digest or transaction.before_digest
     return True
+
+
+def closed_observation(
+    raw_log: str,
+    *,
+    since: datetime,
+    now: datetime,
+    anchor: str,
+    current_digest: str,
+    registry_path: Path,
+    root: Path,
+) -> bool:
+    """Verify an authorized recovery round against its recorded file digest.
+
+    Whole-history closure is still reported separately. Read raw lines here because skipping a
+    malformed transaction would remove precisely the evidence this check needs to refuse.
+    """
+    if since.tzinfo is None or now.tzinfo is None or not anchor or not current_digest:
+        return False
+    expected = anchor
+    previous: datetime | None = None
+    try:
+        for line in raw_log.splitlines():
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            stamp = datetime.fromisoformat(row["at"])
+            if stamp.tzinfo is None:
+                return False
+            if stamp < since:
+                if previous is not None:
+                    return False
+                continue
+            if stamp > now or (previous is not None and stamp < previous):
+                return False
+            if (root / row["registry_path"]).resolve() != registry_path.resolve():
+                return False
+            if row["action"] not in (APPLY, ROLLBACK, NOOP) or row["before_digest"] != expected:
+                return False
+            after = row["after_digest"]
+            if not isinstance(after, str) or not after:
+                return False
+            if row["action"] in (ROLLBACK, NOOP) and after != expected:
+                return False
+            expected, previous = after, stamp
+    except (ValueError, KeyError, TypeError):
+        return False
+    return expected == current_digest
