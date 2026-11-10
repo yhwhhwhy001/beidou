@@ -21862,3 +21862,17 @@ demo 的 profile、registry、证据都不动，demo 循环不需要重启。mai
 
 同日 08:49Z 复核：恢复后 05:00、06:00、07:00、08:00Z 四个小时周期均产出记录，最新心跳
 为 08:00:36Z / OK，construction `0a82ff40868d`、registry `56e317fe2ea6` 与恢复时相同。
+
+
+## 2026-11-09 · Demo失联恢复与成员表证据重出
+
+操作者授权检查修复，并明确同意重建成员表及按原协议重验。进入时 main@3ca909e5，governance/verdicts.jsonl已有改动，本次保留。
+
+- 首次恢复于05:28Z由本会话执行，PID23722，重启计数73到74。启动对账后SKIPPED，06:00Z至12:00Z七个完整周期成功，registry 56e317fe2ea6、construction 0a82ff40868d。
+- 两个构造测试19项通过。新成员表在隔离数据根重建，末行2026-11-08，2108次日刷新，并集214。SXPUSDT REST已下架，历史数据保留并按精确400/-1121分类。
+- 沿用176275d6预登记协议，crowding_window网格0/72、prior172、charge2，重验报告tsmom-validation-20261109T120227Z.json为WEAK_PASS，OOS1.7847对门1.5622，账本追加2行。
+- 12:07Z以governance apply事务发布，actor codex-authorized-repair。候选镜像及采纳记录同步，证据门与dataset blocking为空。
+- 按事务要求重新载入原Demo。SIGTERM在等待下一K线时未立即退出，在安全窗口核对0挂单后按RUNBOOK执行kickstart -k。新状态restarted_at=2026-11-09T12:12:29+00:00，restarts=75。启动写SKIPPED，下一完整周期待13:00Z验证。交易引擎与数据修复源文件mtime早于新进程启动，观察轮及事务检查命令在重载后继续完善，由独立巡检进程执行。
+- 操作者授权修复后七天L3观察轮，起点为paper实际完整周期2026-11-09T06:00:23Z，原始周期记录保留。发布暴露9月12日至本次事务的历史哈希缺口，操作者另授权本轮以恢复时registry原文件哈希0edd932a5779定锚，整史继续显示BROKEN。七天前本轮继续FAIL。
+
+网络证据定位到共同Shadowrocket TUN路径，当前MacPacketTunnel在11月8日19:34(+08)启动后paper恢复。历史节点、DNS或ISP底层原因没有直接证据。运行记录、失败报告及完整红灯均位于.beidou/repairs/20261109-runtime。

@@ -6,10 +6,11 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+import httpx
 import pandas as pd
 
 from beidou_data.archive import FUTURES_MARKET, ArchiveClient, Month, month_range
-from beidou_data.binance_public import PublicClient, drop_unclosed
+from beidou_data.binance_public import PublicClient, drop_unclosed, is_invalid_symbol
 from beidou_data.spot import SymbolNotListed
 from beidou_data.store import FundingStore, KlineStore
 
@@ -89,6 +90,12 @@ def sync_klines(
         tail = drop_unclosed(public.klines_range(symbol, interval, tail_start, now_ms), now_ms)
     except SymbolNotListed:
         report.not_listed = True
+        tail = pd.DataFrame()
+    except httpx.HTTPStatusError as exc:
+        if is_invalid_symbol(exc):
+            report.not_listed = True
+        else:
+            report.errors.append(f"rest tail: {type(exc).__name__}: {exc}")
         tail = pd.DataFrame()
     except Exception as exc:
         report.errors.append(f"rest tail: {type(exc).__name__}: {exc}")

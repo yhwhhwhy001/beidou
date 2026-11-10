@@ -76,6 +76,23 @@
 | `com.beidou.shadow` | L4 金丝雀 soak：拿 `config/alpha_registry.candidate.yaml` 在 armed 循环旁边跑 168 个 dry-run 周期，写 `.beidou/live-shadow-dry-run`，不碰账户、不重排 universe。一轮跑满就停，不论其中失败几个。停靠的是 `run_shadow.sh` 启动前问记录，不是 `KeepAlive`，见下文「shadow soak 怎么停」。读数：`beidou governance canary`，只评最近一轮 | `cp deploy/com.beidou.shadow.plist ~/Library/LaunchAgents/ && launchctl load -w ~/Library/LaunchAgents/com.beidou.shadow.plist` |
 | `com.beidou.paper-l3` | §5 L3 的七天累积器：`--paper` 在 mainnet 价位上撮合，`--state-dir .beidou/paper-l3`，无凭据、结构上不可能变成交易进程。读数：`beidou live soak --check`（**报告而不闸**：前六天按构造必然为假，接进 `failed` 等于每小时误报一周） | `cp deploy/com.beidou.paper-l3.plist ~/Library/LaunchAgents/ && launchctl load -w ~/Library/LaunchAgents/com.beidou.paper-l3.plist` |
 
+### L3 修复后的独立观察轮
+
+2026-11-09 操作者授权在完整历史之外登记修复后的七天观察轮。`live soak` 默认仍评整份记录。
+在所读 `--state-dir` 中存在 `observation.json` 时，先输出全历史结果，再输出观察轮结果，
+`--check` 使用后者。每小时巡检使用同一入口，无需另起纸面交易进程。
+
+登记文件包含 `since`（修复后首个完整周期的带时区 `at`）、`interval_seconds`、`registry` 和完整
+`construction` 摘要。只能在该完整周期实际出现后登记。它保留全部 `cycles.jsonl`，记录不足七天仍失败。
+观察轮要求每根计划 K 线连续且末次记录新鲜，缺失、重复、乱序、未运行周期、构造或 registry 变化均失败。
+ERROR 无治理决定、连续 ERROR 少于三次和事务链检查继续生效。元数据损坏会使检查失败。
+新事故发生后先排查和修复，再由操作者决定是否登记下一轮，不自动移动起点。
+
+观察轮另登记 `registry_path` 和 `transaction_anchor`。后者是恢复时核实的registry原文件摘要，
+取 `beidou_governance.promote.digest_of` 的值。本轮首个事务的before必须等于锚点，内部事务链闭合，
+末个after必须等于当前文件摘要。无新事务时当前文件仍须等于锚点。原始事务行的损坏、未来时间、
+时间倒序及其他registry路径均使本轮失败。2026-11-09 操作者明确授权此观察范围，历史断层仍单列BROKEN。
+
 `com.beidou.proxy-probe` 曾是第三个，2026-09-22 撤除：它是临时测量，判读做出来了就该收。
 结论与读数在 `docs/RESEARCH_LOG.md`「2026-09-22 · 代理路径：对照臂的判读结清」一节；
 要装回去（例如复核换节点的效果）：

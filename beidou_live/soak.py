@@ -39,11 +39,13 @@ incident the hourly check was alerting about is not a week that proved unattende
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
+from itertools import pairwise
 from typing import Any
 
 from beidou_live.health import STUCK_IN_ERROR_STREAK
+from beidou_live.scheduler import NO_WAKE_REASONS
 
 #: What a cycle must not have done to count as having decided nothing.  Each is a governance action
 #: the loop can take on its own; an ERROR cycle that took one would be KILL-AR-20 failing in practice.
@@ -74,10 +76,11 @@ class SoakReading:
     deciding_errors: tuple[str, ...] = ()
     transactions_closed: bool | None = None
     notes: tuple[str, ...] = field(default_factory=tuple)
+    observation_problems: tuple[str, ...] = ()
 
     @property
     def long_enough(self) -> bool:
-        return self.days >= self.required_days
+        return self.days >= self.required_days and not self.observation_problems
 
     @property
     def literal_pass(self) -> bool:
@@ -199,6 +202,68 @@ def score(
     )
 
 
+def score_observation(
+    cycles: Sequence[Mapping[str, Any]],
+    *,
+    since: datetime,
+    now: datetime,
+    interval_seconds: float,
+    registry: str,
+    construction: str,
+    required_days: float = 7.0,
+    transactions_closed: bool | None = None,
+    no_decision_phases: Sequence[str] = ("ERROR",),
+) -> SoakReading:
+    """Score an explicitly authorized recovery round without discarding the original record.
+
+    The first row must be the completed cycle the operator named. Every scheduled bar must be
+    present, and the latest row must still be fresh. A pair of rows a week apart proves no soak.
+    The default whole-record scorer and its callers retain their existing semantics.
+    """
+    if since.tzinfo is None or now.tzinfo is None:
+        raise ValueError("observation timestamps must include a timezone")
+    if not 0 < interval_seconds <= 86_400 or not registry or not construction:
+        raise ValueError("observation requires an interval, registry and construction")
+    rows = [row for row in cycles if datetime.fromisoformat(str(row.get("at"))) >= since]
+    reading = score(
+        rows,
+        required_days=required_days,
+        transactions_closed=transactions_closed,
+        no_decision_phases=no_decision_phases,
+    )
+    if not rows:
+        return replace(reading, observation_problems=("观察轮尚无完整周期",))
+    stamps = [datetime.fromisoformat(str(row["at"])) for row in rows]
+    bars = [int(row["bar_open_ms"]) for row in rows]
+    problems: list[str] = []
+    if any(row.get("dry_run") or row.get("phase") not in (None, "OK", "ERROR", "SKIPPED") for row in rows):
+        problems.append("观察轮包含演练或未知周期状态")
+    if any(
+        not 0 <= stamp.timestamp() - bar / 1000 - interval_seconds < interval_seconds
+        for stamp, bar in zip(stamps, bars, strict=True)
+    ):
+        problems.append("观察轮 K 线与实际记录时间不匹配")
+    if stamps[0] != since or rows[0].get("phase") in ("ERROR", "SKIPPED"):
+        problems.append("观察起点必须对应首个完整周期")
+    if any(b - a != interval_seconds * 1000 for a, b in pairwise(bars)):
+        problems.append("观察轮存在缺失、重复或乱序 K 线")
+    if any(b <= a for a, b in pairwise(stamps)):
+        problems.append("观察轮时间戳没有严格递增")
+    age = (now - stamps[-1]).total_seconds()
+    if not 0 <= age <= interval_seconds + 60:
+        problems.append("观察轮末次周期已过期或位于未来")
+    if any(row.get("reason") in NO_WAKE_REASONS for row in rows):
+        problems.append("观察轮包含未运行的计划周期")
+    completed = [row for row in rows if row.get("phase") not in ("ERROR", "SKIPPED")]
+    if any(row.get("registry") != registry or row.get("construction") != construction for row in completed):
+        problems.append("观察轮 registry 或构造与登记值不一致")
+    return replace(
+        reading,
+        days=min((bars[-1] - bars[0]) / 86_400_000, (stamps[-1] - since).total_seconds() / 86_400),
+        observation_problems=tuple(problems),
+    )
+
+
 def render(reading: SoakReading) -> str:
     lines = [
         f"soak     {reading.cycles} cycles, {reading.days:.2f}/{reading.required_days:.0f} days",
@@ -214,5 +279,6 @@ def render(reading: SoakReading) -> str:
     if reading.transactions_closed is not None:
         lines.append(f"事务链     {'closed' if reading.transactions_closed else 'BROKEN'}")
     lines.extend(f"  - {note}" for note in reading.notes)
+    lines.extend(f"  ! {problem}" for problem in reading.observation_problems)
     lines.extend(f"  ! ERROR cycle decided something: {why}" for why in reading.deciding_errors)
     return "\n".join(lines)

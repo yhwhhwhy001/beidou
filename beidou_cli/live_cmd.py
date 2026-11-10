@@ -480,7 +480,7 @@ def live_run(
 
 @live.command("soak")
 @click.option("--state-dir", default=".beidou/paper-l3", show_default=True, help="Which soak to score.")
-@click.option("--days", default=7.0, show_default=True, help="§5 L3's window.")
+@click.option("--days", default=7.0, show_default=True, help="Minimum observation span for §5 L3.")
 @click.option("--root", default=".", help="Checkout to read the transaction log from.")
 @click.option("--check", is_flag=True, help="Exit non-zero when L3 as ruled fails.")
 def live_soak(state_dir: str, days: float, root: str, check: bool) -> None:
@@ -501,8 +501,8 @@ def live_soak(state_dir: str, days: float, root: str, check: bool) -> None:
     The literal reading is still computed and printed.  Ruling it out of the gate is not deleting it.
     """
     from beidou_governance.policy import Policy
-    from beidou_governance.promote import closed, read_log
-    from beidou_live.soak import render, score
+    from beidou_governance.promote import closed, closed_observation, digest_of, read_log
+    from beidou_live.soak import render, score, score_observation
 
     path = Path(state_dir) / "cycles.jsonl"
     if not path.exists():
@@ -518,6 +518,39 @@ def live_soak(state_dir: str, days: float, root: str, check: bool) -> None:
         transactions_closed=closed(log) if log else None,
         no_decision_phases=Policy().no_decision_phases,
     )
+    observation = Path(state_dir) / "observation.json"
+    if observation.exists():
+        click.echo("全历史（保留原始失败记录）")
+        click.echo(render(reading))
+        try:
+            metadata = json.loads(observation.read_text(encoding="utf-8"))
+            since = datetime.fromisoformat(metadata["since"])
+            checkout = Path(root).resolve()
+            registry_path = checkout / metadata["registry_path"]
+            transaction_path = checkout / "governance" / "transactions.jsonl"
+            round_closed = closed_observation(
+                transaction_path.read_text(encoding="utf-8") if transaction_path.exists() else "",
+                since=since,
+                now=datetime.now(UTC),
+                anchor=metadata["transaction_anchor"],
+                current_digest=digest_of(registry_path.read_text(encoding="utf-8")),
+                registry_path=registry_path,
+                root=checkout,
+            )
+            reading = score_observation(
+                rows,
+                since=since,
+                now=datetime.now(UTC),
+                interval_seconds=float(metadata["interval_seconds"]),
+                registry=metadata["registry"],
+                construction=metadata["construction"],
+                required_days=days,
+                transactions_closed=round_closed,
+                no_decision_phases=Policy().no_decision_phases,
+            )
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise click.ClickException(f"invalid {observation}: {exc}") from exc
+        click.echo(f"修复后观察轮 {since.isoformat()}")
     click.echo(render(reading))
     if check and not reading.passes:
         raise SystemExit(1)

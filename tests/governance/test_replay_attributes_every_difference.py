@@ -105,6 +105,8 @@ ADOPTIONS = {
     # so the cited evidence's membership manifest matches disk again and the dataset gate clears.  Same WEAK_PASS under the
     # same D-043 cap; `--to` unpinned so the window extends to the new table's last row.  N = 359, 2 new trials.
     "reports/research/tsmom-validation-20261019T021124Z.json": "2026-10-19",
+    # Authorized membership rebuild and same-protocol re-issue, adopted by governance transaction.
+    "reports/research/tsmom-validation-20261109T120227Z.json": "2026-11-09",
 }
 ACKNOWLEDGED = ("book-tsmom-flow-20260908T105322Z.json",)
 
