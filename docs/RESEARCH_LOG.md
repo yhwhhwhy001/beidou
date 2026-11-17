@@ -21887,3 +21887,20 @@ charge 为 2，新增两行进入本 checkout 的统一 trials ledger。其余�
 
 本轮用途为配套成员表证据重出。通过现有完整验证、family gate 与启动门后进入治理发布。
 失败时保存失败结果与原指针，记录数据发布阻断。JCT/Q 资格及集中度只进行诊断，策略变更另记采纳证据。
+
+
+## 2026-11-17 · 隔离重验结果与运行修复交付
+
+成员表在隔离副本重建到 2026-11-16，历史成员 215 个，小时线与资金费同步均完成。929 个日线候选中
+GAIBUSDT 返回 -1122；官方状态为 PENDING_TRADING，成员表从未纳入它。本轮验证沿用预登记两格网格，
+trials ledger 恰追加 2 行。tsmom 新证据为 WEAK_PASS，OOS Sharpe 1.8339，最新 family gate 1.5600，N=367。
+报告为 `reports/research/tsmom-validation-20261117T052750Z.json`，sha256 为
+`f7f2117e157b2c24aa629f57c9137badb069de750ce282d4500217b76018154f`。治理事务在隔离工作树的
+before 为 bdbda9a2fa2c，after 为 753b38f5d304。candidate 同步引用本轮证据，模型摘要为 56e317fe2ea6。
+
+工程提交 4f473cb5 的独立及实施方完整验证均为 3370 passed、10 skipped。两次历史异常的宿主日志包含
+Clamshell Sleep 与短 DarkWake。常规周期对每次新提交检查时效和 bar 归属，已发送订单按既有查询/取消
+协议收尾。成功周期跨越的收盘时刻纳入漏周期记录，健康检查同时读取计划覆盖与实际订单标识冲突。
+Demo 和 paper launcher 使用进程级 idle-sleep 断言。持续观察的宿主在线条件与合盖休眠另行记录。
+
+数据发布、Demo 首个完整周期、模型复现和七天观察在本轮运行证据目录继续登记。
