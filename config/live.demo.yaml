@@ -1,5 +1,6 @@
 profile: demo
 venue:
+  trust_env: false  # explicit Binance HTTP path; the host VPN routing still applies
   rest_url: https://demo-fapi.binance.com          # allow-listed demo host; mainnet is refused by beidou_exchange.guard
   # Names of the environment variables holding the credentials (values never live in this repo).
   # These are the operator's existing exports; verified 2026-09-03 against demo-fapi
@@ -15,6 +16,7 @@ venue:
   # a different book from the one the backtest describes, and the backtest models no collateral at all.
   multi_assets_margin: true
 market_data:
+  trust_env: false
   rest_url: https://fapi.binance.com               # public, unauthenticated reads only (D-002)
   interval: 1h
   # Lower bound only: the loop requests max(history_bars, min_history_bars + model warmup) closed bars, i.e. 1,442

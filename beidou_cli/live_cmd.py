@@ -54,6 +54,7 @@ from beidou_live.config import (
     build_pool,
     build_store,
     build_venue,
+    http_trust_env,
     live_config,
     load_profile,
     mainnet_release,
@@ -110,7 +111,7 @@ def _paper_state_dir(payload: Mapping[str, Any], state_dir: str) -> Path:
     return Path((payload.get("paths", {}) or {}).get("state_dir", ".beidou/live")).with_name("paper")
 
 
-def clock_skew_seconds(rest_url: str) -> float | None:
+def clock_skew_seconds(rest_url: str, *, trust_env: bool = True) -> float | None:
     """Venue server time minus this host's clock, in seconds; ``None`` when the venue cannot be reached.
 
     A drifting host clock does not stop the loop (the REST client measures its own offset for signing, and
@@ -118,7 +119,7 @@ def clock_skew_seconds(rest_url: str) -> float | None:
     heartbeat `at`, the UTC-day boundary that triggers the pool refresh - comes from this clock.
     """
     try:
-        with PublicClient(rest_url, timeout=10.0, max_retries=1) as public:
+        with PublicClient(rest_url, timeout=10.0, max_retries=1, trust_env=trust_env) as public:
             before = time.time()
             server = public.server_time_ms()
             after = time.time()
@@ -127,9 +128,9 @@ def clock_skew_seconds(rest_url: str) -> float | None:
     return (server - (before + after) / 2 * 1000) / 1000.0
 
 
-def _paper_venue(market_url: str, balance: float, state_path: Path) -> PaperVenue:
+def _paper_venue(market_url: str, balance: float, state_path: Path, *, trust_env: bool = True) -> PaperVenue:
     """Paper venue with mainnet trading rules (public exchangeInfo) and persistent simulated positions."""
-    with PublicClient(market_url) as public:
+    with PublicClient(market_url, trust_env=trust_env) as public:
         payload = public.exchange_info()
     return PaperVenue.from_exchange_info(payload, balance=balance, state_path=state_path)
 
@@ -368,7 +369,12 @@ def live_run(
     market = build_market_data(payload)
     venue: Venue
     if paper:
-        venue = _paper_venue(market.base_url, paper_balance, store.directory / "paper_venue.json")
+        venue = _paper_venue(
+            market.base_url,
+            paper_balance,
+            store.directory / "paper_venue.json",
+            trust_env=http_trust_env((payload.get("market_data", {}) or {}).get("trust_env", True)),
+        )
     else:
         venue = build_venue(payload, (config.kill_switch_path, *config.kill_switch_paths), mainnet=release)
     alert_config = payload.get("alerts", {}) or {}
@@ -613,7 +619,10 @@ def live_status(
     interval = str((payload.get("market_data", {}) or {}).get("interval", "1h"))
     threshold = max_age_seconds if max_age_seconds is not None else 2.0 * interval_seconds(interval)
     problems: list[str] = []
-    skew = clock_skew_seconds(str((payload.get("market_data", {}) or {}).get("rest_url", DEFAULT_BASE_URL)))
+    skew = clock_skew_seconds(
+        str((payload.get("market_data", {}) or {}).get("rest_url", DEFAULT_BASE_URL)),
+        trust_env=http_trust_env((payload.get("market_data", {}) or {}).get("trust_env", True)),
+    )
     if skew is None:
         click.echo("时钟：取不到交易所时间（本项跳过）")
     else:

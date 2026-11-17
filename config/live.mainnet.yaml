@@ -9,6 +9,7 @@
 # 权益不超过环境变量 `BEIDOU_MAINNET_MAX_EQUITY_USDT`。上限不写进这里：仓库是公开的。
 profile: mainnet                                   # mainnet: the guard's third condition
 venue:
+  trust_env: false  # explicit Binance HTTP path; the host VPN routing still applies
   rest_url: https://fapi.binance.com               # mainnet
   # mainnet: names only, never values.  Different from demo's on purpose, so a shell holding the demo key
   # cannot start this profile and the two kill switches can never be the same file.
@@ -19,6 +20,7 @@ venue:
   # never sets it.  This is what makes the D-035 factor 1.0 here, against demo's 1.7479.
   multi_assets_margin: false
 market_data:
+  trust_env: false
   rest_url: https://fapi.binance.com
   interval: 1h
   history_bars: 400

@@ -56,6 +56,7 @@ class BinanceRestClient:
         recv_window_ms: int = 10_000,
         timeout_seconds: float = 15.0,
         max_retries: int = 3,
+        trust_env: bool = True,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         # docs/MAINNET_READINESS.md §4.2, the hole §4.1 names: `guard` is optional, and without one nothing
@@ -76,6 +77,7 @@ class BinanceRestClient:
         self._client = httpx.AsyncClient(
             base_url=self.rest_url,
             timeout=timeout_seconds,
+            trust_env=trust_env,
             headers={"X-MBX-APIKEY": api_key, "User-Agent": "beidou-v5"},
             transport=transport,
         )

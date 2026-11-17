@@ -89,9 +89,13 @@ class PublicClient:
     _klines_path = "/fapi/v1/klines"
     _page_limit = MAX_KLINE_LIMIT
 
-    def __init__(self, base_url: str = DEFAULT_BASE_URL, timeout: float = 20.0, max_retries: int = 5) -> None:
+    def __init__(
+        self, base_url: str = DEFAULT_BASE_URL, timeout: float = 20.0, max_retries: int = 5, *, trust_env: bool = True
+    ) -> None:
         self.base_url = base_url.rstrip("/")
-        self._client = httpx.Client(base_url=self.base_url, timeout=timeout, headers={"User-Agent": "beidou-v5"})
+        self._client = httpx.Client(
+            base_url=self.base_url, timeout=timeout, trust_env=trust_env, headers={"User-Agent": "beidou-v5"}
+        )
         self._max_retries = max_retries
 
     def close(self) -> None:
@@ -220,9 +224,13 @@ class PublicClient:
 class AsyncPublicClient:
     """Async twin of :class:`PublicClient` for the live loop."""
 
-    def __init__(self, base_url: str = DEFAULT_BASE_URL, timeout: float = 20.0, max_retries: int = 4) -> None:
+    def __init__(
+        self, base_url: str = DEFAULT_BASE_URL, timeout: float = 20.0, max_retries: int = 4, *, trust_env: bool = True
+    ) -> None:
         self.base_url = base_url.rstrip("/")
-        self._client = httpx.AsyncClient(base_url=self.base_url, timeout=timeout, headers={"User-Agent": "beidou-v5"})
+        self._client = httpx.AsyncClient(
+            base_url=self.base_url, timeout=timeout, trust_env=trust_env, headers={"User-Agent": "beidou-v5"}
+        )
         self._max_retries = max_retries
 
     async def aclose(self) -> None:

@@ -50,6 +50,8 @@ from beidou_shared.config import env_secret, load_yaml
 # A reader is one module that reads the key, not every one.  `beidou_live.config` means the loop reads it,
 # through the functions below.
 PROFILE_KEY_READERS: dict[str, str] = {
+    "venue.trust_env": "beidou_live.config",
+    "market_data.trust_env": "beidou_live.config",
     "venue.rest_url": "beidou_live.config",
     "venue.api_key_env": "beidou_live.config",
     "venue.api_secret_env": "beidou_live.config",
@@ -395,9 +397,17 @@ def build_model_from_profile(profile: dict[str, Any]) -> tuple[AlphaModel, Regis
     return build_model(registry, profile), registry
 
 
+def http_trust_env(value: Any) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError("trust_env must be a YAML boolean")
+    return value
+
+
 def build_market_data(profile: dict[str, Any]) -> PublicMarketData:
     market = profile.get("market_data", {}) or {}
-    return PublicMarketData(str(market.get("rest_url", "https://fapi.binance.com")))
+    return PublicMarketData(
+        str(market.get("rest_url", "https://fapi.binance.com")), trust_env=http_trust_env(market.get("trust_env", True))
+    )
 
 
 def mainnet_release(profile: Mapping[str, Any], profile_path: str, *, flag: bool) -> MainnetRelease:
@@ -417,6 +427,7 @@ def build_venue(
         env_secret(str(venue_cfg.get("api_secret_env", "BEIDOU_DEMO_API_SECRET"))),
         guard=guard,
         recv_window_ms=int(venue_cfg.get("recv_window_ms", 10_000)),
+        trust_env=http_trust_env(venue_cfg.get("trust_env", True)),
     )
     return BinanceUsdmVenue(client)
 
