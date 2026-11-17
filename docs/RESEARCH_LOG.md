@@ -22028,3 +22028,24 @@ capital=10000，purge/embargo=1442，5 folds及6 CPCV groups。trial账原22241�
 reports/research/health-completion-baseline、health-completion-pool_gate、health-completion-hrp。
 紧凑evidence_construction摘要的旧定义未含budget_mode，本次用完整portfolio及trial construction_digest
 区分三臂；候选裁定所需配置差异与报告sha均逐项保存。当前构造进入既有前向观察流程。
+
+## 2026-11-18 · T2/T7 补全修复实际部署
+
+操作者要求修复未完成项，本轮执行代理在安全窗口载入PR #311的合并提交3bad12e7。目的为部署网络逐尝试
+观测、只读分层探测，以及具有同bar完成凭据的重启元数据识别。部署前两个构造测试19项通过，实际启动
+evidence及dataset blocking为空，账户14仓/0挂单且逐币对账一致。部署前状态和原观察文件已备份。
+
+北京时间04:45:44启动Demo PID16717，restarted_at为20:45:44Z，restarts为79。
+04:46:14启动paper-L3 PID16741，startup于20:47:16Z完成，restarts为23。
+04:46:44启动当前候选Shadow PID16837，restarts为1，launcher按原轮剩余159次尝试继续。两路caffeinate
+分别为16726和16747。16份关键源码、profile、registry与launcher逐字节匹配固定工程提交6b8766de，
+部署源码文件修改时间均早于新PID启动。
+
+paper同步exchangeInfo引导实际记录同request_id的三次尝试。前两次TLS各约20.003秒超时，第三次TLS约
+17.321秒后HTTP200；DNS/TCP在毫秒级，error_class为ConnectTimeout，failed_phase与failure_kind为tls。
+重试前后的实际结果完整保留。稍后的
+同官方host直连/系统代理只读公共time对照各三次均成功，应用层两路径仍受主机TUN可用性影响。
+
+新reader对真实paper记录的10个原始行读取为9个实际周期，单列1条幂等重启元数据，0 ERROR/0 SKIPPED，
+完整性无问题，恢复锚链closed。since继续为2026-11-17T12:00:25Z，元数据原文件SHA未变，七天时长尚未满足。
+全历史失败、正式事务缺口与原始行均保留。部署后下一完整周期及真实巡检按实际发生时间继续记录。
