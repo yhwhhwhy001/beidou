@@ -32,6 +32,7 @@ from typing import Any
 #: Every key a cycle row may carry, with a one-line note on what it is for.  Grouped by the phase that
 #: writes it, because "which writer owns this key" is the question a reader most often needs answered.
 KEYS: dict[str, str] = {
+    "timing": "cycle start, read/plan boundaries and the stage reached on failure",
     # --- identity and timing -------------------------------------------------------------------
     "at": "when the row was appended (added by `StateStore._append`, not by the engine)",
     "bar_open_ms": "the closed bar this cycle decided on",

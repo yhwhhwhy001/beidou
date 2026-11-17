@@ -95,7 +95,8 @@ DOWNTIME_REASON = "no process was running at this bar's close"
 #: the close, and the downtime's, from the next process.  Both are misses and M-Q03 charges them; neither
 #: is a restart (`restart_cost`) nor an attempted cycle (M-001, `cycle_health`).  One set for both readers,
 #: because they ask the same question of the same rows.
-NO_WAKE_REASONS = frozenset({BACKOFF_REASON, DOWNTIME_REASON})
+CYCLE_OVERRUN_REASON = "previous cycle crossed this bar's close"
+NO_WAKE_REASONS = frozenset({BACKOFF_REASON, DOWNTIME_REASON, CYCLE_OVERRUN_REASON})
 
 #: How far back a restart charges.  A week: past that the days are out of every window M-Q03 and the
 #: daily report read, and a state directory that old is a different question from a missed bar.

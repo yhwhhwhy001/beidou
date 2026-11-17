@@ -17,5 +17,9 @@
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO"
+# Scope the idle-sleep assertion to this PID, which exec preserves for the trading loop.
+if [ -x /usr/bin/caffeinate ]; then
+  /usr/bin/caffeinate -i -w "$$" >/dev/null 2>&1 &
+fi
 exec "$REPO/.venv/bin/beidou" live run --profile config/live.demo.yaml --immediate \
     --paper --state-dir .beidou/paper-l3 "$@"

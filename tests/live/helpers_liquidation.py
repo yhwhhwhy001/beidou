@@ -286,6 +286,16 @@ def breaker_engine(
     symbols = ["BTCUSDT", "ETHUSDT"]
     cursor = 400
     market = FakeMarketData(panel, cursor)
+    clock = FakeClock(market.bar_open_ms(cursor) + 5_000)
+    bars = market.closed_bars
+
+    async def current_bars(*args: Any) -> Any:
+        import pandas as pd
+
+        market.cursor = int(panel.index.searchsorted(pd.Timestamp(clock.now_ms(), unit="ms", tz="UTC").floor("h")))
+        return await bars(*args)
+
+    market.closed_bars = current_bars  # type: ignore[method-assign]
     prices = {s: float(panel.close[s].iloc[cursor - 1]) for s in symbols}
     venue = _FailingVenue(succeed_at=succeed_at, prices=prices)
     # A REAL `WebhookAlerts` over a mock transport, not the recording stub: the stub has no dedup, so
@@ -329,7 +339,7 @@ def breaker_engine(
         ),
         market=market,
         venue=venue,
-        clock=FakeClock(market.bar_open_ms(cursor) + 5_000),
+        clock=clock,
         store=store,
         alerts=alerts,  # type: ignore[arg-type]
     )

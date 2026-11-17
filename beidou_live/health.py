@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from beidou_live.scheduler import NO_WAKE_REASONS
+from beidou_live.scheduler import ALREADY_REBALANCED_REASON, NO_WAKE_REASONS, last_closed_bar_open_ms
 
 #: When a run of ERROR cycles stops being the proxy blinking and becomes an incident.  `live status
 #: --check` fails on `phase == "ERROR" and consecutive_errors >= 3`, which is the alarm that pages the
@@ -131,4 +131,62 @@ def _clean_days(now: datetime, failure_days: set[str], restarted_at: str | None)
             return days
 
 
-__all__ = ["CycleHealth", "cycle_health"]
+def schedule_health(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    now: datetime,
+    interval_ms: int,
+    window_hours: float = 24.0,
+    window_seconds: float = 0.0,
+    started_at: str | None = None,
+) -> dict[str, Any]:
+    """Read each due bar, allowing the current bar its recorded execution window."""
+    live = [r for r in rows if not r.get("dry_run") and isinstance(r.get("bar_open_ms"), int)]
+    last_due = last_closed_bar_open_ms(int(now.timestamp() * 1000 - window_seconds * 1000), interval_ms)
+    first = last_due - max(0, int(window_hours * 3_600_000 / interval_ms) - 1) * interval_ms
+    if started_at:
+        start = datetime.fromisoformat(started_at)
+        first = max(first, last_closed_bar_open_ms(int(start.timestamp() * 1000), interval_ms))
+    elif live:
+        first = max(first, min(int(r["bar_open_ms"]) for r in live))
+    expected = set(range(first, last_due + 1, interval_ms))
+    by_bar: dict[int, list[Mapping[str, Any]]] = {}
+    for row in live:
+        bar = int(row["bar_open_ms"])
+        if bar in expected and row.get("reason") != ALREADY_REBALANCED_REASON:
+            by_bar.setdefault(bar, []).append(row)
+    missing = sorted(expected - by_bar.keys())
+    missed = sum(any(r.get("reason") in NO_WAKE_REASONS for r in group) for group in by_bar.values())
+    duplicates = sum(max(0, len(group) - 1) for group in by_bar.values())
+    conflicting_orders = 0
+    for group in by_bar.values():
+        ids: dict[str, set[str]] = {}
+        for row in group:
+            for order in row.get("orders") or []:
+                if order.get("client_order_id") and order.get("order_id"):
+                    ids.setdefault(str(order["client_order_id"]), set()).add(str(order["order_id"]))
+        conflicting_orders += sum(max(0, len(values) - 1) for values in ids.values())
+    mismatched = 0
+    for group in by_bar.values():
+        for row in group:
+            clock = row.get("clock") or {}
+            offset = clock.get("whole_bars")
+            as_of = row.get("as_of_ms")
+            if offset is not None and as_of is not None:
+                mismatched += int(int(as_of) != int(row["bar_open_ms"]) + int(offset) * interval_ms)
+    successes = [r for r in live if r.get("phase") not in ("ERROR", "SKIPPED") and not r.get("skip") and r.get("at")]
+    last_success = max((str(r["at"]) for r in successes), default=None)
+    return {
+        "expected": len(expected),
+        "recorded": len(by_bar),
+        "missing": len(missing),
+        "missing_bars": missing,
+        "missed": missed,
+        "duplicates": duplicates,
+        "conflicting_orders": conflicting_orders,
+        "bar_mismatches": mismatched,
+        "last_success_at": last_success,
+    }
+
+
+__all__ = ["CycleHealth", "cycle_health", "schedule_health"]

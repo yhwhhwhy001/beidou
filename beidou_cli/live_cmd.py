@@ -73,7 +73,7 @@ from beidou_live.engine import (
 )
 from beidou_live.execution_fidelity import ReplayInputs
 from beidou_live.factor_loadings import archive_funding, archive_history, factor_reading
-from beidou_live.health import STUCK_IN_ERROR_STREAK, cycle_health
+from beidou_live.health import STUCK_IN_ERROR_STREAK, cycle_health, schedule_health
 from beidou_live.inputs import required_history
 from beidou_live.lock import APP_SUPPORT, LockBusy, SingleInstanceLock, account_lock_path
 from beidou_live.paper import PaperVenue
@@ -688,6 +688,30 @@ def live_status(
                 f"周期成功率 {health.success_rate:.1%} < {min_success_rate:.0%}"
                 f"（{health.attempts} 次中失败 {health.failures} 次，最近一次在 {health.last_failure}）"
             )
+    recent = last_scored_cycle(store) or {}
+    coverage = schedule_health(
+        store.read_jsonl(store.cycles_path),
+        now=datetime.now(UTC),
+        interval_ms=interval_seconds(interval) * 1000,
+        window_hours=float(min_success_window),
+        window_seconds=float(recent.get("window_seconds") or 0.0),
+        started_at=state.started_at,
+    )
+    coverage_line = (
+        f"计划周期：应有 {coverage['expected']} 根，记录 {coverage['recorded']} 根，缺失 {coverage['missing']} 根，"
+        f"未运行 {coverage['missed']} 根，重复尝试 {coverage['duplicates']} 次，同标识多订单 {coverage['conflicting_orders']} 个，"
+        f"行情归属异常 {coverage['bar_mismatches']} 根；"
+        f"最后成功 {coverage['last_success_at'] or '暂无'}"
+    )
+    click.echo(coverage_line)
+    if any(coverage[k] for k in ("missing", "missed", "conflicting_orders", "bar_mismatches")):
+        problems.append("计划周期完整性异常；" + coverage_line)
+    if coverage["last_success_at"] is None:
+        problems.append("没有成功完成的交易周期")
+    else:
+        success_age = (datetime.now(UTC) - datetime.fromisoformat(coverage["last_success_at"])).total_seconds()
+        if success_age > threshold or success_age < -60:
+            problems.append(f"最后成功周期不新鲜，距当前 {success_age:.0f}s")
     # "Why did that symbol flatten?" is asked at this prompt, and the answer was spread over five
     # settings in three packages with two of them binding on only one side of the system.  Printed as
     # the live half plus the count of what research does differently, so the divergence is visible to

@@ -64,4 +64,8 @@ fi
 # have exited 1 before `beidou` ever ran - the strict evidence gate above would never have been
 # reached, and every relaunch would have died the same way.  CI's bash is 5.x and cannot see it:
 # tests/cli/test_the_bridge_expiry_survives_the_bash_launchd_runs.py checks the expansion by text.
+# Scope the idle-sleep assertion to this PID, which exec preserves for the trading loop.
+if [ -x /usr/bin/caffeinate ]; then
+  /usr/bin/caffeinate -i -w "$$" >/dev/null 2>&1 &
+fi
 exec "$REPO/.venv/bin/beidou" live run --profile config/live.demo.yaml --immediate --armed ${BRIDGE[@]+"${BRIDGE[@]}"} "$@"

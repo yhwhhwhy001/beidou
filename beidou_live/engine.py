@@ -51,6 +51,7 @@ from beidou_live.risk_budget import RiskBudgetParams, attributed_drawdown_state,
 from beidou_live.scheduler import (
     ALREADY_REBALANCED_REASON,
     BACKOFF_REASON,
+    CYCLE_OVERRUN_REASON,
     DOWNTIME_MAX_BARS,
     DOWNTIME_REASON,
     last_closed_bar_open_ms,
@@ -61,6 +62,7 @@ from beidou_live.scheduler import (
     within_rebalance_window,
 )
 from beidou_live.state import LiveState, StateStore, utc_now_iso
+from beidou_shared.submission import checked_submission, read_budget
 
 logger = logging.getLogger(__name__)
 
@@ -677,6 +679,7 @@ class LiveEngine:
                 attempted += 1
                 if await self.guarded_cycle(bar) is not None:
                     succeeded += 1
+                self._record_elapsed_bars()
             else:
                 # Reconciliation already ran in startup(); what is skipped is only the rebalance, and
                 # the skip is recorded rather than inferred - L1-01's error was counting the fills that
@@ -703,9 +706,16 @@ class LiveEngine:
             attempted += 1
             if await self.guarded_cycle(bar) is not None:
                 succeeded += 1
+            self._record_elapsed_bars()
         return succeeded
 
-    def _record_downtime(self, *, before_ms: int) -> None:
+    def _record_elapsed_bars(self) -> None:
+        self._record_downtime(
+            before_ms=last_closed_bar_open_ms(self.clock.now_ms(), self.config.interval_ms) + self.config.interval_ms,
+            reason=CYCLE_OVERRUN_REASON,
+        )
+
+    def _record_downtime(self, *, before_ms: int, reason: str = DOWNTIME_REASON) -> None:
         """One row per bar that closed while no process was running, up to (not including) ``before_ms``.
 
         The gap starts after the newest bar the record already names, not after `state.last_bar_ms`:
@@ -738,12 +748,13 @@ class LiveEngine:
         now = self.clock.now_ms()
         window = self.rebalance_window if self.rebalance_window is not None else 0.0
         for bar in range(first, before_ms, interval):
-            self._record_missed_rebalance(bar, late_seconds(bar, interval, at_ms=now), window, reason=DOWNTIME_REASON)
+            self._record_missed_rebalance(bar, late_seconds(bar, interval, at_ms=now), window, reason=reason)
         logger.warning(
-            "no process was running at %d bar closes (%s .. %s); each counted as a missed rebalance",
+            "%d bar closes missed (%s .. %s): %s",
             (before_ms - first) // interval,
             datetime.fromtimestamp(first / 1000, tz=UTC).isoformat(),
             datetime.fromtimestamp((before_ms - interval) / 1000, tz=UTC).isoformat(),
+            reason,
         )
 
     def _record_missed_rebalance(
@@ -849,6 +860,7 @@ class LiveEngine:
                     "targets": dict(self.state.last_targets),
                     "dry_run": self.config.dry_run,
                     **decided,
+                    "timing": partial.get("timing", {}),
                 }
             )
             logger.exception("cycle %s failed", bar_open_ms)
@@ -881,16 +893,48 @@ class LiveEngine:
         return required_history(self.model, self.config.history_bars)
 
     async def run_cycle(self, bar_open_ms: int) -> dict[str, Any]:
+        remaining = (
+            None
+            if self.rebalance_window is None
+            else self.rebalance_window - late_seconds(bar_open_ms, self.config.interval_ms, at_ms=self.clock.now_ms())
+        )
+        with read_budget(remaining), checked_submission(lambda: self._check_cycle_time(bar_open_ms)):
+            return await self._run_cycle(bar_open_ms)
+
+    async def _run_cycle(self, bar_open_ms: int) -> dict[str, Any]:
         config = self.config
+        self._cycle_record = {
+            "bar_open_ms": bar_open_ms,
+            "timing": {"started_ms": self.clock.now_ms(), "phase": "universe"},
+            **soak.no_decisions(),
+        }
+        self._check_cycle_time(bar_open_ms)
         universe_update = await self._maybe_refresh_universe(bar_open_ms)
+        self._cycle_record["universe_update"] = universe_update
         managed = self.managed_symbols()
-        inputs = await model_inputs(self.market, self.model, managed, config.interval, self.history_bars)
-        usable = inputs.bars
-        mark = getattr(self.venue, "mark", None)
-        if callable(mark):  # paper venue: marks follow the newest closed bar
-            mark(latest_closes(usable))
-        clock = await self._clock_skew()
-        snapshot = await take_snapshot(self.venue, managed)
+        remaining = (
+            None
+            if self.rebalance_window is None
+            else max(
+                0.0, self.rebalance_window - late_seconds(bar_open_ms, config.interval_ms, at_ms=self.clock.now_ms())
+            )
+        )
+        timing = self._cycle_record["timing"]
+        async with asyncio.timeout(remaining):
+            timing["phase"] = "model_inputs"
+            inputs = await model_inputs(self.market, self.model, managed, config.interval, self.history_bars)
+            usable = inputs.bars
+            mark = getattr(self.venue, "mark", None)
+            if callable(mark):  # paper venue: marks follow the newest closed bar
+                mark(latest_closes(usable))
+            timing["market_ready_ms"] = self.clock.now_ms()
+            timing["phase"] = "clock"
+            clock = await self._clock_skew()
+            timing["phase"] = "snapshot"
+            snapshot = await take_snapshot(self.venue, managed)
+        self._cycle_record["timing"]["inputs_ready_ms"] = self.clock.now_ms()
+        self._check_cycle_time(bar_open_ms)
+        timing["phase"] = "income"
         self._roll_day(bar_open_ms, snapshot.equity)
         self.state.leaving = [symbol for symbol in self.state.leaving if symbol in snapshot.positions]
         flows = (
@@ -898,8 +942,12 @@ class LiveEngine:
             if config.dry_run
             else await self._ingest_income(bar_open_ms, snapshot.equity)
         )
+        self._check_cycle_time(bar_open_ms)
+        timing["phase"] = "probes_and_risk"
         probes = await self._check_probes(bar_open_ms)
         ladder = await self._risk_ladder(bar_open_ms)
+        self._cycle_record["risk_ladder"] = ladder
+        timing["phase"] = "model"
         targets = self.model.targets(
             usable,
             inputs.funding,
@@ -911,6 +959,10 @@ class LiveEngine:
             reference_symbols=list(self.universe),
         )
         latest_bar_ms = int(targets.as_of.timestamp() * 1000)
+        expected = bar_open_ms + int(clock.get("whole_bars") or 0) * config.interval_ms
+        if self.rebalance_window is not None and latest_bar_ms != expected:
+            raise RuntimeError(f"cycle bar mismatch: expected {expected}, model {latest_bar_ms}")
+        self._check_cycle_time(bar_open_ms)
         # exposure throttle (D-015): one scalar on the whole book, driven by venue equity vs its high-water mark
         #
         # READ THIS BEFORE ENABLING `drawdown_throttle`.  The ruler here is VENUE equity, which on a
@@ -981,6 +1033,7 @@ class LiveEngine:
         # contract - collecting data may never be the reason a book stops trading.
         metrics_snapshot = await self._snapshot_metrics()
         record: dict[str, Any] = {
+            **self._cycle_record,
             "bar_open_ms": bar_open_ms,
             "bar": datetime.fromtimestamp(bar_open_ms / 1000, tz=UTC).isoformat(),
             "as_of_ms": latest_bar_ms,
@@ -1101,6 +1154,9 @@ class LiveEngine:
                 record, targets.contributions, getattr(targets, "book_weights", None), latest_closes(usable)
             )
             return record
+        self._check_cycle_time(bar_open_ms)
+        timing["phase"] = "plan_and_execute"
+        timing["plan_ready_ms"] = self.clock.now_ms()
         liquidity = self._liquidity(usable) if config.rebalance.max_participation > 0 else None
         decision_closes = latest_closes(usable)
         orders, skipped = plan_rebalance(
@@ -1145,6 +1201,19 @@ class LiveEngine:
         self._finish_cycle(record, targets.contributions, getattr(targets, "book_weights", None), latest_closes(usable))
         return record
 
+    def _check_cycle_time(self, bar_open_ms: int) -> None:
+        if self.rebalance_window is None:
+            return
+        now = self.clock.now_ms()
+        age = late_seconds(bar_open_ms, self.config.interval_ms, at_ms=now)
+        next_bar_closed = last_closed_bar_open_ms(now, self.config.interval_ms) > bar_open_ms
+        if next_bar_closed or not within_rebalance_window(
+            seconds_since_close=age, window_seconds=self.rebalance_window
+        ):
+            raise TimeoutError(
+                f"cycle deadline exceeded: bar {bar_open_ms}, age {age}s, window {self.rebalance_window}s"
+            )
+
     async def _place(self, order: PlannedOrder) -> ExecutionReport:
         return await execute_order(
             self.venue,
@@ -1152,6 +1221,11 @@ class LiveEngine:
             self.clock,
             poll_attempts=self.config.poll_attempts,
             poll_interval_seconds=self.config.poll_interval_seconds,
+            before_submit=(
+                (lambda: self._check_cycle_time(int((self._cycle_record or {})["bar_open_ms"])))
+                if self.rebalance_window is not None
+                else None
+            ),
         )
 
     def _record_fill(
@@ -1226,6 +1300,8 @@ class LiveEngine:
         exits included - from being sent.  Both paths now send everything, record what came back, and
         only then re-raise the first failure, so the ERROR row still says the cycle failed.
         """
+        if self.rebalance_window is not None:
+            self._check_cycle_time(int(record["bar_open_ms"]))
         orders = sorted(orders, key=lambda order: not order.reduce_only)
         if self.config.dry_run:
             for order in orders:
@@ -2153,6 +2229,7 @@ class LiveEngine:
         book_weights: Mapping[str, Mapping[str, float]] | None = None,
         closes: Mapping[str, float] | None = None,
     ) -> None:
+        record.setdefault("timing", {}).update(completed_ms=self.clock.now_ms(), phase="complete")
         # Reaching here means the cycle completed (a guard skip is a completed cycle too), so the error streak
         # is over.  The count used to live on the persisted state and had to be cleared before the save, or a
         # restart in the gap loaded a phantom error; since DL-L2 it is a process attribute and that whole class
