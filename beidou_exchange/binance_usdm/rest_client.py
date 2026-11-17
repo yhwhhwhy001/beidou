@@ -18,10 +18,12 @@ import time
 from collections.abc import Mapping
 from typing import Any
 from urllib.parse import urlencode, urlsplit
+from uuid import uuid4
 
 import httpx
 
 from beidou_exchange.guard import GuardError, WriteGuard, normalize_host
+from beidou_shared.network_evidence import NetworkAttempt
 from beidou_shared.submission import bounded_read, submission_check
 from beidou_shared.types import OrderOutcomeUnknown, VenueError
 
@@ -74,6 +76,7 @@ class BinanceRestClient:
         self._guard = guard
         self._recv_window = int(recv_window_ms)
         self._max_retries = max_retries
+        self._trust_env = trust_env
         self._client = httpx.AsyncClient(
             base_url=self.rest_url,
             timeout=timeout_seconds,
@@ -123,6 +126,7 @@ class BinanceRestClient:
         mutating = method in {"POST", "PUT", "DELETE"}
         delay = 0.5
         last_error: Exception | None = None
+        request_id = uuid4().hex
         for attempt in range(self._max_retries + 1):
             if mutating:
                 if self._guard is not None:
@@ -131,40 +135,56 @@ class BinanceRestClient:
                 if check is not None:
                     check()
             payload = self._sign(params) if signed else {k: v for k, v in params.items() if v is not None}
-            try:
-                if method == "GET":
-                    response = await self._client.get(path, params=payload)
-                elif method == "DELETE":
-                    response = await self._client.delete(path, params=payload)
+            retry_after: float | None = None
+            with NetworkAttempt(method, self.rest_url, path, attempt + 1, self._trust_env, request_id) as evidence:
+                try:
+                    if method == "GET":
+                        response = await self._client.get(
+                            path, params=payload, extensions={"trace": evidence.async_trace}
+                        )
+                    elif method == "DELETE":
+                        response = await self._client.delete(
+                            path, params=payload, extensions={"trace": evidence.async_trace}
+                        )
+                    else:
+                        response = await self._client.request(
+                            method, path, data=payload, extensions={"trace": evidence.async_trace}
+                        )
+                except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError, httpx.PoolTimeout) as exc:
+                    # nothing was sent: safe to retry for reads and writes alike.  `ProxyError` is the local
+                    # proxy refusing the CONNECT (its 503), so the tunnel to the venue never opened, and
+                    # `PoolTimeout` never got a connection.  Neither subclasses the two before them, so until
+                    # 2026-09-25 a proxy 503 on an order read as "maybe sent" while the same 503 on a read
+                    # was retried.
+                    last_error = exc
+                    evidence.failure(exc)
+                    self._note_transport_failure(exc)
+                except httpx.TransportError as exc:
+                    self._note_transport_failure(exc)
+                    evidence.failure(exc)
+                    if mutating:
+                        raise _ambiguous(f"{type(exc).__name__} after sending {method} {path}", params) from exc
+                    last_error = exc
                 else:
-                    response = await self._client.request(method, path, data=payload)
-            except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError, httpx.PoolTimeout) as exc:
-                # nothing was sent: safe to retry for reads and writes alike.  `ProxyError` is the local
-                # proxy refusing the CONNECT (its 503), so the tunnel to the venue never opened, and
-                # `PoolTimeout` never got a connection.  Neither subclasses the two before them, so until
-                # 2026-09-25 a proxy 503 on an order read as "maybe sent" while the same 503 on a read
-                # was retried.
-                last_error = exc
-                self._note_transport_failure(exc)
-            except httpx.TransportError as exc:
-                self._note_transport_failure(exc)
-                if mutating:
-                    raise _ambiguous(f"{type(exc).__name__} after sending {method} {path}", params) from exc
-                last_error = exc
-            else:
-                self.consecutive_transport_failures = 0
-                self._read_rate_headers(response.headers)
-                outcome = self._interpret(response, method, path, params)
-                if outcome.retry_after is None:
-                    return outcome.data
-                if outcome.resync_clock:
-                    await self.sync_clock()
-                last_error = outcome.error
-                delay = max(delay, outcome.retry_after)
-            if attempt >= self._max_retries:
-                break
-            await asyncio.sleep(delay + random.uniform(0.0, 0.25))
-            delay = min(delay * 2.0, 20.0)
+                    evidence.response(response.status_code)
+                    self.consecutive_transport_failures = 0
+                    self._read_rate_headers(response.headers)
+                    outcome = self._interpret(response, method, path, params)
+                    if outcome.retry_after is None:
+                        return outcome.data
+                    if outcome.resync_clock:
+                        await self.sync_clock()
+                    last_error = outcome.error
+                    if outcome.error is not None:
+                        evidence.failure(outcome.error)
+                    retry_after = outcome.retry_after
+                    delay = max(delay, outcome.retry_after)
+                if attempt >= self._max_retries:
+                    break
+                wait = delay + random.uniform(0.0, 0.25)
+                with evidence.backoff(wait, retry_after):
+                    await asyncio.sleep(wait)
+                delay = min(delay * 2.0, 20.0)
         if isinstance(last_error, VenueError):
             raise last_error
         raise VenueError(f"{method} {path} failed after {self._max_retries + 1} attempts: {last_error}", retryable=True)

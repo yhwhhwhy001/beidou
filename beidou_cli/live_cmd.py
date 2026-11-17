@@ -144,6 +144,23 @@ def _logging(verbose: bool) -> None:
     logging.getLogger("httpx").setLevel(logging.WARNING)
 
 
+@live.command("network")
+@click.option("--profile", default="config/live.demo.yaml", show_default=True)
+@click.option("--timeout-seconds", default=10.0, type=click.FloatRange(min=0, max=60, min_open=True))
+@click.option("--check", is_flag=True, help="Exit non-zero when the independent direct probe fails.")
+def network_cmd(profile: str, timeout_seconds: float, check: bool) -> None:
+    """Measure direct DNS/TCP/TLS separately without credentials or order actions."""
+    from beidou_live.network_probe import probe_network
+
+    payload = load_profile(profile)
+    venue = payload["venue"]
+    result = probe_network(str(venue["rest_url"]), timeout_seconds)
+    result["configured_http_trust_env"] = http_trust_env(venue.get("trust_env", True))
+    click.echo(json.dumps(result, indent=2))
+    if check and not result["ok"]:
+        raise SystemExit(1)
+
+
 def trades_the_account(*, dry_run: bool, paper: bool, state_dir: str, registry_override: str | None) -> bool:
     """DL-G5: is this the process trading the account?  Only that one may write the shared records.
 
