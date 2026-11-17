@@ -14,7 +14,7 @@ from tests.live.fakes import FakeClock
 
 
 @pytest.mark.parametrize("cancel_failure", ["503", "timeout"])
-@pytest.mark.parametrize("final_state", ["FILLED", "CANCELED", "PARTIALLY_FILLED", "missing", "error"])
+@pytest.mark.parametrize("final_state", ["FILLED", "CANCELED", "PARTIALLY_FILLED", "missing", "error", "decreased"])
 async def test_cancel_uncertainty_always_queries_and_retains_known_fill(cancel_failure, final_state):
     calls = []
     queries = 0
@@ -43,7 +43,16 @@ async def test_cancel_uncertainty_always_queries_and_retains_known_fill(cancel_f
         if queries == 4 and final_state == "error":
             return httpx.Response(503)
         return httpx.Response(
-            200, json={**ack, "executedQty": "0.6", "status": final_state if queries == 4 else "PARTIALLY_FILLED"}
+            200,
+            json={
+                **ack,
+                "executedQty": "0.1" if queries == 4 and final_state == "decreased" else "0.6",
+                "status": "CANCELED"
+                if queries == 4 and final_state == "decreased"
+                else final_state
+                if queries == 4
+                else "PARTIALLY_FILLED",
+            },
         )
 
     client = BinanceRestClient(

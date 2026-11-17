@@ -23,7 +23,7 @@ from uuid import uuid4
 import httpx
 
 from beidou_exchange.guard import GuardError, WriteGuard, normalize_host
-from beidou_shared.http_retry import retry_after_seconds
+from beidou_shared.http_retry import MAX_RETRY_BACKOFF_SECONDS, retry_after_seconds
 from beidou_shared.network_evidence import NetworkAttempt
 from beidou_shared.submission import bounded_read, read_deadline, submission_check
 from beidou_shared.types import OrderOutcomeUnknown, VenueError
@@ -186,7 +186,7 @@ class BinanceRestClient:
                 with evidence.backoff(wait, retry_after):
                     if check is not None:
                         check()
-                    if read_deadline() is None and wait > 20.0:
+                    if read_deadline() is None and wait > MAX_RETRY_BACKOFF_SECONDS:
                         raise VenueError("retry wait exceeds the 20s recovery backoff limit", retryable=True)
                     await bounded_read(asyncio.sleep(wait))
                 delay = min(delay * 2.0, 20.0)

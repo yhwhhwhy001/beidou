@@ -7,6 +7,8 @@ import time
 from datetime import UTC
 from email.utils import parsedate_to_datetime
 
+MAX_RETRY_BACKOFF_SECONDS = 20.0
+
 
 def _http_date(value: str | None) -> float | None:
     try:

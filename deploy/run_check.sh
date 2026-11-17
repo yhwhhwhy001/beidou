@@ -103,7 +103,8 @@ loop_checks() {
     else
       failed=1
       cat "$diagnostics" >&2
-      notify "${PREFIX:-}${check}" "$(printf '%s\n' "$output"; cat "$diagnostics")"
+      output="$(printf '%s\n' "$output"; cat "$diagnostics")"
+      notify "${PREFIX:-}${check}" "$(echo "$output" | tail -n 3 | tr '\n' ' ')"
     fi
   done
   rm -f "$diagnostics"

@@ -60,7 +60,9 @@ async def execute_order(
         except VenueError as exc:
             return ExecutionReport(order, "REJECTED", None, f"{exc} (code {exc.code})")
         if ack is not None and not ack.is_terminal:
-            latest = await _poll(venue, order, clock, poll_attempts, poll_interval_seconds, until_terminal=True)
+            latest = await _poll(
+                venue, order, clock, poll_attempts, poll_interval_seconds, until_terminal=True, known=ack
+            )
             ack = latest or ack
             if not ack.is_terminal:
                 canceled = final = None
@@ -73,7 +75,14 @@ async def execute_order(
                     final = await venue.query_order(order.symbol, order.client_order_id)
                 except VenueError as exc:
                     recovery_errors.append(f"final query: {exc}")
-                ack = final or canceled or ack
+                if canceled is not None and canceled.executed_qty >= ack.executed_qty:
+                    ack = canceled
+                latest = final or canceled
+                if latest is not None and latest.executed_qty < ack.executed_qty:
+                    return ExecutionReport(
+                        order, "UNKNOWN", ack, "recovery acknowledgement decreased known executed quantity"
+                    )
+                ack = latest or ack
                 if not ack.is_terminal:
                     detail = "; ".join(recovery_errors) or "final query did not confirm a terminal order"
                     return ExecutionReport(order, "UNKNOWN", ack, detail)
@@ -98,16 +107,24 @@ async def _resolve_fill_price(venue: Venue, order: PlannedOrder, ack: OrderAck) 
 
 
 async def _poll(
-    venue: Venue, order: PlannedOrder, clock: Clock, attempts: int, interval: float, *, until_terminal: bool = False
+    venue: Venue,
+    order: PlannedOrder,
+    clock: Clock,
+    attempts: int,
+    interval: float,
+    *,
+    until_terminal: bool = False,
+    known: OrderAck | None = None,
 ) -> OrderAck | None:
-    found: OrderAck | None = None
+    found = known
     for _ in range(max(1, attempts)):
         await clock.sleep(interval)
         try:
             latest = await venue.query_order(order.symbol, order.client_order_id)
         except VenueError:
             continue
-        found = latest or found
+        if latest is not None and (found is None or latest.executed_qty >= found.executed_qty):
+            found = latest
         if found is not None and (not until_terminal or found.is_terminal):
             return found
     return found
