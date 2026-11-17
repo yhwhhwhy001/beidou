@@ -9,6 +9,25 @@
 同一 K 线恢复重试及幂等回执的重复尝试单独展示。
 运行 profile 的 `venue.trust_env` 与 `market_data.trust_env` 控制 Binance 客户端的环境和系统 HTTP
 代理发现。当前显式设为 `false`，请求采用直接 HTTP 连接，系统 VPN/TUN 路由仍生效。
+
+### 网络故障分层取证
+
+`beidou live network --check` 对当前profile官方host执行独立、只读的DNS/TCP/TLS探测。总预算默认10秒，
+DNS超时可以返回，TCP逐地址使用剩余预算，TLS沿原host进行SNI与证书验证。该时点的独立探测与发生故障时
+的应用请求各自保留时间戳。该命令的direct_socket_probe使用直连socket，结果同时展示profile的HTTP代理
+设置。公共HTTP可达性由同profile的时钟/verify查询另行核验。
+
+交易循环的network字段及beidou.network日志逐尝试记录host、固定endpoint、HTTP状态、异常类别、传输阶段、
+重试/Retry-After和退避时长。httpcore的connect_tcp包含DNS，运行字段标为dns_tcp；复用连接或缺少trace
+显示reused_or_unobserved。attempt到首个trace的时长是前置等待上界，PoolTimeout单独标为pool_wait。
+wall与monotonic差仅提供暂停/时钟异常线索，宿主休眠归因继续核对pmset日志。原始trace内容及签名参数
+属于脱敏边界，证据字段只保存受限类别与数值。单周期最多内嵌1024次尝试，完整尝试按INFO写入现有进程日志。
+
+主路径使用profile配置的官方venue host及trust_env=false。备选为同一官方host通过系统HTTP代理发现的
+人工诊断路径，本机已观测127.0.0.1:1082；其节点和TUN出口可能与主路径共享。主备HTTP可达性应分别实测，
+不能从应用层选路推导独立ISP。备选路径的启用须按现有安全窗口、构造测试、配置证据和授权执行。周期内
+UNKNOWN沿原host及clientOrderId查询恢复，主备路径设计保留该结果语义。主网/测试网/Demo的host边界继续
+由WriteGuard执行，数据和签名请求不会因本节而获得跨环境路由权限。
 客户端 API 省略该字段时默认为 `true`。同步 paper 引导与状态时钟检查使用同一项设置。
 
 

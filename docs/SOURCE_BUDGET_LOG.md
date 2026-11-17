@@ -1969,6 +1969,13 @@ lines say why: `max_loss` is inside `construction_fingerprint`, so changing it c
 
 ## beidou_live
 
+### 2026-11-18 分层网络只读诊断
+
+T2验收补齐分步DNS、已解析IP的TCP及SNI/证书验证TLS探测。独立探测使用统一时间预算，覆盖DNS阻塞、
+IPv6失败后IPv4连接和资源回收，沿官方host白名单执行。循环只增加task-local网络证据的采集与错误行保留。
+实测17,318行，旧顶17,200，新顶17,491，按1%政策保留173行余量。交易判断、resolver和订单恢复路径沿用
+既有实现。新增生产代码对应原方案T2的可归因诊断要求。
+
 ### 2026-11-09 · 顶 17_023 -> 17_200（修复后 L3 观察轮的完整性验证）
 
 操作者授权增加显式修复观察轮。新增计分入口复用原有 L3 判据，并检查首个完整周期、计划 K 线连续性、
@@ -4379,6 +4386,13 @@ client id 去查。代理拒绝 CONNECT 的 `ProxyError`（本机最常见的故
 docstring，它们是这道门唯一的说明书，不压缩。
 
 ## beidou_shared
+
+### 2026-11-18 HTTP尝试证据
+
+共享NetworkAttempt接入同步公共、异步公共和签名客户端，记录传输阶段、状态、重试/Retry-After、取消、
+UNKNOWN和wall/monotonic差。原始headers、params、body、trace kwargs和异常消息均由脱敏边界排除。
+并发按ContextVar隔离，日志故障保留原始交易结果。实测537行，旧顶384，新顶577，按政策保留40行余量。
+该增量用于补齐已批准T2，测试包含先红后绿、预算取消、写结果未知和日志故障反例。
 
 ### 2026-11-17 beidou_shared 运行时效与并发读取
 

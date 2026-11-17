@@ -15,6 +15,7 @@ from typing import Any, Self
 import httpx
 import pandas as pd
 
+from beidou_shared.network_evidence import NetworkAttempt
 from beidou_shared.submission import bounded_read
 
 DEFAULT_BASE_URL = "https://fapi.binance.com"
@@ -97,6 +98,7 @@ class PublicClient:
             base_url=self.base_url, timeout=timeout, trust_env=trust_env, headers={"User-Agent": "beidou-v5"}
         )
         self._max_retries = max_retries
+        self._trust_env = trust_env
 
     def close(self) -> None:
         self._client.close()
@@ -112,22 +114,29 @@ class PublicClient:
     def get(self, path: str, params: Mapping[str, Any] | None = None) -> Any:
         delay = 1.0
         for attempt in range(self._max_retries + 1):
-            try:
-                response = self._client.get(path, params=dict(params or {}))
-            except httpx.TransportError:
-                if attempt >= self._max_retries:
-                    raise
-                time.sleep(delay + random.uniform(0, 0.5))
-                delay = min(delay * 2, 30.0)
-                continue
-            if response.status_code in RETRYABLE_STATUS and attempt < self._max_retries:
-                retry_after = response.headers.get("Retry-After")
-                wait = float(retry_after) if retry_after else delay
-                time.sleep(wait + random.uniform(0, 0.5))
-                delay = min(delay * 2, 60.0)
-                continue
-            response.raise_for_status()
-            return response.json()
+            with NetworkAttempt("GET", self.base_url, path, attempt + 1, self._trust_env) as evidence:
+                try:
+                    response = self._client.get(path, params=dict(params or {}), extensions={"trace": evidence.trace})
+                    evidence.response(response.status_code)
+                except httpx.TransportError as exc:
+                    evidence.failure(exc)
+                    if attempt >= self._max_retries:
+                        raise
+                    wait = delay + random.uniform(0, 0.5)
+                    with evidence.backoff(wait):
+                        time.sleep(wait)
+                    delay = min(delay * 2, 30.0)
+                    continue
+                if response.status_code in RETRYABLE_STATUS and attempt < self._max_retries:
+                    retry_after = response.headers.get("Retry-After")
+                    wait = float(retry_after) if retry_after else delay
+                    wait += random.uniform(0, 0.5)
+                    with evidence.backoff(wait, float(retry_after) if retry_after else None):
+                        time.sleep(wait)
+                    delay = min(delay * 2, 60.0)
+                    continue
+                response.raise_for_status()
+                return response.json()
         raise RuntimeError("unreachable")
 
     def server_time_ms(self) -> int:
@@ -232,6 +241,7 @@ class AsyncPublicClient:
             base_url=self.base_url, timeout=timeout, trust_env=trust_env, headers={"User-Agent": "beidou-v5"}
         )
         self._max_retries = max_retries
+        self._trust_env = trust_env
 
     async def aclose(self) -> None:
         await self._client.aclose()
@@ -242,21 +252,30 @@ class AsyncPublicClient:
     async def _get(self, path: str, params: Mapping[str, Any] | None = None) -> Any:
         delay = 1.0
         for attempt in range(self._max_retries + 1):
-            try:
-                response = await self._client.get(path, params=dict(params or {}))
-            except httpx.TransportError:
-                if attempt >= self._max_retries:
-                    raise
-                await asyncio.sleep(delay + random.uniform(0, 0.5))
-                delay = min(delay * 2, 30.0)
-                continue
-            if response.status_code in RETRYABLE_STATUS and attempt < self._max_retries:
-                retry_after = response.headers.get("Retry-After")
-                await asyncio.sleep((float(retry_after) if retry_after else delay) + random.uniform(0, 0.5))
-                delay = min(delay * 2, 60.0)
-                continue
-            response.raise_for_status()
-            return response.json()
+            with NetworkAttempt("GET", self.base_url, path, attempt + 1, self._trust_env) as evidence:
+                try:
+                    response = await self._client.get(
+                        path, params=dict(params or {}), extensions={"trace": evidence.async_trace}
+                    )
+                    evidence.response(response.status_code)
+                except httpx.TransportError as exc:
+                    evidence.failure(exc)
+                    if attempt >= self._max_retries:
+                        raise
+                    wait = delay + random.uniform(0, 0.5)
+                    with evidence.backoff(wait):
+                        await asyncio.sleep(wait)
+                    delay = min(delay * 2, 30.0)
+                    continue
+                if response.status_code in RETRYABLE_STATUS and attempt < self._max_retries:
+                    retry_after = response.headers.get("Retry-After")
+                    wait = (float(retry_after) if retry_after else delay) + random.uniform(0, 0.5)
+                    with evidence.backoff(wait, float(retry_after) if retry_after else None):
+                        await asyncio.sleep(wait)
+                    delay = min(delay * 2, 60.0)
+                    continue
+                response.raise_for_status()
+                return response.json()
         raise RuntimeError("unreachable")
 
     async def server_time_ms(self) -> int:
