@@ -22,6 +22,7 @@ from urllib.parse import urlencode, urlsplit
 import httpx
 
 from beidou_exchange.guard import GuardError, WriteGuard, normalize_host
+from beidou_shared.submission import bounded_read, submission_check
 from beidou_shared.types import OrderOutcomeUnknown, VenueError
 
 logger = logging.getLogger(__name__)
@@ -106,7 +107,7 @@ class BinanceRestClient:
 
     # --- public API ---------------------------------------------------------
     async def get(self, path: str, params: Mapping[str, Any] | None = None, *, signed: bool = False) -> Any:
-        return await self._request("GET", path, dict(params or {}), signed=signed)
+        return await bounded_read(self._request("GET", path, dict(params or {}), signed=signed))
 
     async def post(self, path: str, params: Mapping[str, Any], *, signed: bool = True) -> Any:
         return await self._request("POST", path, dict(params), signed=signed)
@@ -118,11 +119,15 @@ class BinanceRestClient:
     async def _request(self, method: str, path: str, params: dict[str, Any], *, signed: bool) -> Any:
         method = method.upper()
         mutating = method in {"POST", "PUT", "DELETE"}
-        if mutating and self._guard is not None:
-            self._guard.authorize(method, path, params)
         delay = 0.5
         last_error: Exception | None = None
         for attempt in range(self._max_retries + 1):
+            if mutating:
+                if self._guard is not None:
+                    self._guard.authorize(method, path, params)
+                check = submission_check.get()
+                if check is not None:
+                    check()
             payload = self._sign(params) if signed else {k: v for k, v in params.items() if v is not None}
             try:
                 if method == "GET":

@@ -15,6 +15,8 @@ from typing import Any, Self
 import httpx
 import pandas as pd
 
+from beidou_shared.submission import bounded_read
+
 DEFAULT_BASE_URL = "https://fapi.binance.com"
 KLINE_COLUMNS: tuple[str, ...] = (
     "open_time",
@@ -227,6 +229,9 @@ class AsyncPublicClient:
         await self._client.aclose()
 
     async def get(self, path: str, params: Mapping[str, Any] | None = None) -> Any:
+        return await bounded_read(self._get(path, params))
+
+    async def _get(self, path: str, params: Mapping[str, Any] | None = None) -> Any:
         delay = 1.0
         for attempt in range(self._max_retries + 1):
             try:

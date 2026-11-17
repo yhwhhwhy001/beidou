@@ -21876,3 +21876,31 @@ demo 的 profile、registry、证据都不动，demo 循环不需要重启。mai
 - 操作者授权修复后七天L3观察轮，起点为paper实际完整周期2026-11-09T06:00:23Z，原始周期记录保留。发布暴露9月12日至本次事务的历史哈希缺口，操作者另授权本轮以恢复时registry原文件哈希0edd932a5779定锚，整史继续显示BROKEN。七天前本轮继续FAIL。
 
 网络证据定位到共同Shadowrocket TUN路径，当前MacPacketTunnel在11月8日19:34(+08)启动后paper恢复。历史节点、DNS或ISP底层原因没有直接证据。运行记录、失败报告及完整红灯均位于.beidou/repairs/20261109-runtime。
+
+
+## 2026-11-17 · 预登记：运行修复与成员表配套证据
+
+操作者授权按运行健康修复方案实施并交叉验证。成员表维护采用隔离数据目录，研究沿用
+176275d6 的既有 tsmom 协议。网格为 crowding_window 的 [0, 72]，prior-trials 为 172，
+charge 为 2，新增两行进入本 checkout 的统一 trials ledger。其余配置、成本、退出及验证参数采用
+当前在位配置。数据截止随本轮新成员表，执行前核验成员数据与来源错误。报告的 prereg 指向本节 commit。
+
+本轮用途为配套成员表证据重出。通过现有完整验证、family gate 与启动门后进入治理发布。
+失败时保存失败结果与原指针，记录数据发布阻断。JCT/Q 资格及集中度只进行诊断，策略变更另记采纳证据。
+
+
+## 2026-11-17 · 隔离重验结果与运行修复交付
+
+成员表在隔离副本重建到 2026-11-16，历史成员 215 个，小时线与资金费同步均完成。929 个日线候选中
+GAIBUSDT 返回 -1122；官方状态为 PENDING_TRADING，成员表从未纳入它。本轮验证沿用预登记两格网格，
+trials ledger 恰追加 2 行。tsmom 新证据为 WEAK_PASS，OOS Sharpe 1.8339，最新 family gate 1.5600，N=367。
+报告为 `reports/research/tsmom-validation-20261117T052750Z.json`，sha256 为
+`f7f2117e157b2c24aa629f57c9137badb069de750ce282d4500217b76018154f`。治理事务在隔离工作树的
+before 为 bdbda9a2fa2c，after 为 753b38f5d304。candidate 同步引用本轮证据，模型摘要为 56e317fe2ea6。
+
+工程提交 4f473cb5 的独立及实施方完整验证均为 3370 passed、10 skipped。两次历史异常的宿主日志包含
+Clamshell Sleep 与短 DarkWake。常规周期对每次新提交检查时效和 bar 归属，已发送订单按既有查询/取消
+协议收尾。成功周期跨越的收盘时刻纳入漏周期记录，健康检查同时读取计划覆盖与实际订单标识冲突。
+Demo 和 paper launcher 使用进程级 idle-sleep 断言。持续观察的宿主在线条件与合盖休眠另行记录。
+
+数据发布、Demo 首个完整周期、模型复现和七天观察在本轮运行证据目录继续登记。

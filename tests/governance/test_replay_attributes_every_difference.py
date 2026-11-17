@@ -107,6 +107,7 @@ ADOPTIONS = {
     "reports/research/tsmom-validation-20261019T021124Z.json": "2026-10-19",
     # Authorized membership rebuild and same-protocol re-issue, adopted by governance transaction.
     "reports/research/tsmom-validation-20261109T120227Z.json": "2026-11-09",
+    "reports/research/tsmom-validation-20261117T052750Z.json": "2026-11-17",
 }
 ACKNOWLEDGED = ("book-tsmom-flow-20260908T105322Z.json",)
 

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
 from beidou_live.ports import Clock, Venue
 from beidou_live.rebalancer import PlannedOrder
+from beidou_shared.submission import checked_submission, read_budget
 from beidou_shared.types import OrderAck, OrderOutcomeUnknown, OrderRequest, VenueError
 
 
@@ -36,6 +38,7 @@ async def execute_order(
     *,
     poll_attempts: int = 5,
     poll_interval_seconds: float = 1.0,
+    before_submit: Callable[[], None] | None = None,
 ) -> ExecutionReport:
     existing = await venue.query_order(order.symbol, order.client_order_id)
     if existing is not None:
@@ -43,24 +46,29 @@ async def execute_order(
     request = OrderRequest(
         order.symbol, order.side, order.quantity, order.client_order_id, reduce_only=order.reduce_only
     )
-    try:
-        ack: OrderAck | None = await venue.place_order(request)
-    except OrderOutcomeUnknown as exc:
-        ack = await _poll(venue, order, clock, poll_attempts, poll_interval_seconds)
-        if ack is None:
-            return ExecutionReport(order, "UNKNOWN", None, f"outcome unknown after {poll_attempts} queries: {exc}")
-    except VenueError as exc:
-        return ExecutionReport(order, "REJECTED", None, f"{exc} (code {exc.code})")
-    if ack is not None and not ack.is_terminal:
-        latest = await _poll(venue, order, clock, poll_attempts, poll_interval_seconds, until_terminal=True)
-        ack = latest or ack
-        if not ack.is_terminal:
-            canceled = await venue.cancel_order(order.symbol, order.client_order_id)
-            final = await venue.query_order(order.symbol, order.client_order_id)
-            ack = final or canceled or ack
-    assert ack is not None
-    ack = await _resolve_fill_price(venue, order, ack)
-    return ExecutionReport(order, _status_of(ack), ack)
+    if before_submit is not None:
+        before_submit()
+    # Once submission starts, its result is reconciled under the venue's finite query policy.
+    with read_budget(None), checked_submission(None):
+        try:
+            with checked_submission(before_submit):
+                ack: OrderAck | None = await venue.place_order(request)
+        except OrderOutcomeUnknown as exc:
+            ack = await _poll(venue, order, clock, poll_attempts, poll_interval_seconds)
+            if ack is None:
+                return ExecutionReport(order, "UNKNOWN", None, f"outcome unknown after {poll_attempts} queries: {exc}")
+        except VenueError as exc:
+            return ExecutionReport(order, "REJECTED", None, f"{exc} (code {exc.code})")
+        if ack is not None and not ack.is_terminal:
+            latest = await _poll(venue, order, clock, poll_attempts, poll_interval_seconds, until_terminal=True)
+            ack = latest or ack
+            if not ack.is_terminal:
+                canceled = await venue.cancel_order(order.symbol, order.client_order_id)
+                final = await venue.query_order(order.symbol, order.client_order_id)
+                ack = final or canceled or ack
+        assert ack is not None
+        ack = await _resolve_fill_price(venue, order, ack)
+        return ExecutionReport(order, _status_of(ack), ack)
 
 
 async def _resolve_fill_price(venue: Venue, order: PlannedOrder, ack: OrderAck) -> OrderAck:

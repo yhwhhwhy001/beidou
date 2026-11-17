@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
 from beidou_live.ports import Venue
+from beidou_shared.async_reads import gather_reads
 from beidou_shared.types import AccountState, OrderAck, Position
 
 
@@ -95,7 +95,7 @@ async def take_snapshot(venue: Venue, managed_symbols: Sequence[str]) -> Snapsho
     # starts its children in argument order, so `account` still wins whenever both fail before
     # awaiting I/O; a late `account` failure against an immediate `positions` failure is the case that
     # can now report the other one.  Return values are unchanged either way.
-    account, positions = await asyncio.gather(venue.account(), venue.positions(), return_exceptions=False)
+    account, positions = await gather_reads(venue.account(), venue.positions())
     prices = await venue.mark_prices(list({*managed_symbols, *positions}))
     managed = set(managed_symbols)
     inside = {symbol: position for symbol, position in positions.items() if symbol in managed}

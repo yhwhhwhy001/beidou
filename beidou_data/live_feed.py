@@ -10,6 +10,7 @@ import httpx
 import pandas as pd
 
 from beidou_data.binance_public import DEFAULT_BASE_URL, AsyncPublicClient, drop_unclosed, klines_to_frame
+from beidou_shared.async_reads import gather_reads
 
 logger = logging.getLogger(__name__)
 
@@ -66,7 +67,7 @@ class PublicMarketData:
 
     async def closed_bars(self, symbols: Sequence[str], interval: str, limit: int) -> dict[str, pd.DataFrame]:
         now_ms = await self.server_time_ms()
-        results = await asyncio.gather(*(self._one(symbol, interval, limit, now_ms) for symbol in symbols))
+        results = await gather_reads(*(self._one(symbol, interval, limit, now_ms) for symbol in symbols))
         return {symbol: frame.tail(limit).reset_index(drop=True) for symbol, frame in results}
 
     async def funding_rates(self, symbols: Sequence[str]) -> dict[str, float]:
@@ -89,5 +90,5 @@ class PublicMarketData:
 
     async def funding_history(self, symbols: Sequence[str], start_ms: int) -> dict[str, pd.Series]:
         """Settled funding since ``start_ms`` per symbol (one public request each; see ``MarketData``)."""
-        results = await asyncio.gather(*(self._funding_one(symbol, start_ms) for symbol in symbols))
+        results = await gather_reads(*(self._funding_one(symbol, start_ms) for symbol in symbols))
         return dict(results)
