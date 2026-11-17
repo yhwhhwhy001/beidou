@@ -26,9 +26,14 @@ def funding_series(frame: pd.DataFrame) -> pd.Series:
 
 class PublicMarketData:
     def __init__(
-        self, base_url: str = DEFAULT_BASE_URL, *, concurrency: int = 4, client: AsyncPublicClient | None = None
+        self,
+        base_url: str = DEFAULT_BASE_URL,
+        *,
+        concurrency: int = 4,
+        client: AsyncPublicClient | None = None,
+        trust_env: bool = True,
     ) -> None:
-        self._client = client or AsyncPublicClient(base_url)
+        self._client = client or AsyncPublicClient(base_url, trust_env=trust_env)
         self._semaphore = asyncio.Semaphore(concurrency)
 
     @property

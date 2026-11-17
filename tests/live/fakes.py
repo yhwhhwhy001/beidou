@@ -139,7 +139,7 @@ def paper_venue_from(payload: Mapping[str, Any] | None = None) -> Callable[..., 
     """A drop-in for `live_cmd._paper_venue`: the real `PaperVenue`, with only the fetch replaced."""
     from beidou_live.paper import PaperVenue
 
-    def build(_url: str, balance: float, state_path: Any) -> Any:
+    def build(_url: str, balance: float, state_path: Any, *, trust_env: bool = True) -> Any:
         return PaperVenue.from_exchange_info(dict(payload or EXCHANGE_INFO), balance=balance, state_path=state_path)
 
     return build
