@@ -62,6 +62,7 @@ from beidou_live.scheduler import (
     within_rebalance_window,
 )
 from beidou_live.state import LiveState, StateStore, utc_now_iso
+from beidou_shared.network_evidence import capture_network, network_readings
 from beidou_shared.submission import checked_submission, read_budget
 
 logger = logging.getLogger(__name__)
@@ -861,6 +862,7 @@ class LiveEngine:
                     "dry_run": self.config.dry_run,
                     **decided,
                     "timing": partial.get("timing", {}),
+                    "network": partial.get("network", []),
                 }
             )
             logger.exception("cycle %s failed", bar_open_ms)
@@ -898,7 +900,7 @@ class LiveEngine:
             if self.rebalance_window is None
             else self.rebalance_window - late_seconds(bar_open_ms, self.config.interval_ms, at_ms=self.clock.now_ms())
         )
-        with read_budget(remaining), checked_submission(lambda: self._check_cycle_time(bar_open_ms)):
+        with capture_network(), read_budget(remaining), checked_submission(lambda: self._check_cycle_time(bar_open_ms)):
             return await self._run_cycle(bar_open_ms)
 
     async def _run_cycle(self, bar_open_ms: int) -> dict[str, Any]:
@@ -906,6 +908,7 @@ class LiveEngine:
         self._cycle_record = {
             "bar_open_ms": bar_open_ms,
             "timing": {"started_ms": self.clock.now_ms(), "phase": "universe"},
+            "network": network_readings(),
             **soak.no_decisions(),
         }
         self._check_cycle_time(bar_open_ms)
