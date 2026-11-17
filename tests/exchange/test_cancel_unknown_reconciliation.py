@@ -70,3 +70,47 @@ async def test_cancel_uncertainty_always_queries_and_retains_known_fill(cancel_f
             assert report.error
     finally:
         await client.aclose()
+
+
+@pytest.mark.parametrize("price_response", ["503", "smaller", "nonterminal", "missing"])
+async def test_price_lookup_failure_cannot_erase_a_confirmed_fill(price_response):
+    calls = []
+    ack = {
+        "symbol": "BTCUSDT",
+        "clientOrderId": "fixture-price",
+        "orderId": 1,
+        "side": "BUY",
+        "status": "FILLED",
+        "executedQty": "1",
+        "avgPrice": "0",
+    }
+
+    def handle(request):
+        calls.append(request.method)
+        if request.method == "POST":
+            return httpx.Response(200, json=ack)
+        if len(calls) == 1 or price_response == "missing":
+            return httpx.Response(400, json={"code": -2013})
+        if price_response == "503":
+            return httpx.Response(503)
+        return httpx.Response(
+            200,
+            json={
+                **ack,
+                "executedQty": "0.1" if price_response == "smaller" else "1",
+                "status": "NEW" if price_response == "nonterminal" else "FILLED",
+                "avgPrice": "100",
+            },
+        )
+
+    client = BinanceRestClient(
+        "https://demo-fapi.binance.com", "fixture", "fixture", transport=httpx.MockTransport(handle), max_retries=0
+    )
+    order = PlannedOrder("BTCUSDT", Side.BUY, Decimal("1"), False, "fixture-price", 0.1, 0, 100, 100)
+    try:
+        report = await execute_order(BinanceUsdmVenue(client), order, FakeClock(0))
+        assert calls == ["GET", "POST", "GET"]
+        assert report.status == "FILLED" and report.ack.executed_qty == Decimal("1")
+        assert report.ack.avg_price == 0 and report.error
+    finally:
+        await client.aclose()
