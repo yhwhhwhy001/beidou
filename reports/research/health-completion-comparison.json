@@ -1,0 +1,568 @@
+{
+  "generated_at": "2026-11-17T17:24:33.903850+00:00",
+  "analysis_source_sha256": "05d91a46460d4b950617726aa4a47f9e39b34430a00653048ed8f4687c5ed7dc",
+  "membership_sha256": "39862b57bb741e980ce692dcb3044c018c0b5c9d60470fe567d7d45e4edf343c",
+  "gated_membership_sha256": "8c3f0c25be085b2810972f9abcb293a0312a142da7f580ee316e5db90c32174b",
+  "gated_record_sha256": "03b1f604acc599490a62b8a3a80511508a5c65962335ed2a44aaf5da7a817cb7",
+  "preregistration": [
+    "4caa89fd",
+    "df4642d9"
+  ],
+  "historical_cutoff_exclusive": "2026-11-17T00:00:00Z",
+  "history_reused": true,
+  "current_rules_at": "2026-11-17T16:59:24.774258+00:00",
+  "rules_sha256": "9a4701750c6aea171b0c039167a294fefa19443f4efb17a5395e67608be47520",
+  "common_oos_risk_bars": 44262,
+  "arms": {
+    "baseline": {
+      "validation_report": "reports/research/health-completion-baseline/tsmom-validation-20261117T163907Z.json",
+      "report_sha256": "db6b65c2c3c656015f1b3d057e947334e217412d682666b53164ef897982acbf",
+      "portfolio": {
+        "band_entry_multiple": 2.0,
+        "budget_mode": "inverse_vol",
+        "covariance_halflife": 96,
+        "flat_inside_band": true,
+        "garch_fit_bars": 8760,
+        "garch_refit_bars": 720,
+        "hrp_refit_bars": 720,
+        "max_gross": 2.0,
+        "max_scalar": 3.0,
+        "max_weight": 0.15,
+        "min_asset_vol": 0.1,
+        "no_trade_band": 0.005,
+        "no_trade_rel_band": 0.4,
+        "pool_entry_gate": false,
+        "sleeve_max_gross": 0.0,
+        "vol_halflife": 48,
+        "vol_model": "ewma",
+        "vol_target": 0.175
+      },
+      "validation_verdict": "WEAK_PASS",
+      "full_sample_sharpe": 1.9100193986414054,
+      "oos_sharpe": 1.8234136544303587,
+      "oos_max_drawdown_magnitude": 0.10443833832529303,
+      "fold_sharpes": [
+        2.2202833096824692,
+        0.9502817013340219,
+        2.577358772103446,
+        0.890912286027149,
+        2.5437997699194677
+      ],
+      "cost_per_hour": 4.633540531289354e-06,
+      "turnover_units": 300.0961024346982,
+      "blocked_member_days": 5704,
+      "member_days": 37135,
+      "common_candidate_member_days": 37135,
+      "risk_unmeasured_oos_bars": 1066,
+      "pool_daily_symmetric_difference": 0.358974358974359,
+      "capacity": [
+        {
+          "capital": 5000,
+          "net_sharpe": 1.9140685403179862,
+          "cost_per_hour": 4.5565328207276635e-06,
+          "annualized_cost": 0.03991522750957433
+        },
+        {
+          "capital": 10000,
+          "net_sharpe": 1.9100193986414054,
+          "cost_per_hour": 4.633540531289354e-06,
+          "annualized_cost": 0.04058981505409474
+        },
+        {
+          "capital": 50000,
+          "net_sharpe": 1.8929296913638212,
+          "cost_per_hour": 4.9585284754674115e-06,
+          "annualized_cost": 0.04343670944509453
+        },
+        {
+          "capital": 100000,
+          "net_sharpe": 1.8801224675089254,
+          "cost_per_hour": 5.2020482382373575e-06,
+          "annualized_cost": 0.04556994256695925
+        }
+      ],
+      "current_rule_scenarios": [
+        {
+          "capital": 5000,
+          "entry_orders": 14,
+          "entry_skip_reasons": {
+            "BAND_BLOCKS_ENTRY": 4
+          },
+          "participation_capped": 0,
+          "exit_scenarios": [
+            {
+              "price_factor": 1.0,
+              "held": 14,
+              "orders": 14,
+              "skip_reasons": {},
+              "residual_notional": 0.0,
+              "missing_rules": []
+            },
+            {
+              "price_factor": 0.5,
+              "held": 14,
+              "orders": 14,
+              "skip_reasons": {},
+              "residual_notional": 0.0,
+              "missing_rules": []
+            }
+          ]
+        },
+        {
+          "capital": 10000,
+          "entry_orders": 14,
+          "entry_skip_reasons": {
+            "BAND_BLOCKS_ENTRY": 4
+          },
+          "participation_capped": 0,
+          "exit_scenarios": [
+            {
+              "price_factor": 1.0,
+              "held": 14,
+              "orders": 14,
+              "skip_reasons": {},
+              "residual_notional": 0.0,
+              "missing_rules": []
+            },
+            {
+              "price_factor": 0.5,
+              "held": 14,
+              "orders": 14,
+              "skip_reasons": {},
+              "residual_notional": 0.0,
+              "missing_rules": []
+            }
+          ]
+        },
+        {
+          "capital": 50000,
+          "entry_orders": 14,
+          "entry_skip_reasons": {
+            "BAND_BLOCKS_ENTRY": 4
+          },
+          "participation_capped": 0,
+          "exit_scenarios": [
+            {
+              "price_factor": 1.0,
+              "held": 14,
+              "orders": 14,
+              "skip_reasons": {},
+              "residual_notional": 0.0,
+              "missing_rules": []
+            },
+            {
+              "price_factor": 0.5,
+              "held": 14,
+              "orders": 14,
+              "skip_reasons": {},
+              "residual_notional": 0.0,
+              "missing_rules": []
+            }
+          ]
+        },
+        {
+          "capital": 100000,
+          "entry_orders": 14,
+          "entry_skip_reasons": {
+            "BAND_BLOCKS_ENTRY": 4
+          },
+          "participation_capped": 0,
+          "exit_scenarios": [
+            {
+              "price_factor": 1.0,
+              "held": 14,
+              "orders": 14,
+              "skip_reasons": {},
+              "residual_notional": 0.0,
+              "missing_rules": []
+            },
+            {
+              "price_factor": 0.5,
+              "held": 14,
+              "orders": 14,
+              "skip_reasons": {},
+              "residual_notional": 0.0,
+              "missing_rules": []
+            }
+          ]
+        }
+      ],
+      "median_effective_bets": 1.7256496727251243,
+      "median_same_side_correlation": 0.6845005643230022,
+      "blocked_member_day_fraction": 0.15360172344149725,
+      "blocked_common_denominator_fraction": 0.15360172344149725
+    },
+    "pool_gate": {
+      "validation_report": "reports/research/health-completion-pool_gate/tsmom-validation-20261117T164154Z.json",
+      "report_sha256": "54cfd38cca2b3d9943e2f2c49d038293c0de69405967cbb47339e369d393ff2e",
+      "portfolio": {
+        "band_entry_multiple": 2.0,
+        "budget_mode": "inverse_vol",
+        "covariance_halflife": 96,
+        "flat_inside_band": true,
+        "garch_fit_bars": 8760,
+        "garch_refit_bars": 720,
+        "hrp_refit_bars": 720,
+        "max_gross": 2.0,
+        "max_scalar": 3.0,
+        "max_weight": 0.15,
+        "min_asset_vol": 0.1,
+        "no_trade_band": 0.005,
+        "no_trade_rel_band": 0.4,
+        "pool_entry_gate": true,
+        "sleeve_max_gross": 0.0,
+        "vol_halflife": 48,
+        "vol_model": "ewma",
+        "vol_target": 0.175
+      },
+      "validation_verdict": "FAIL",
+      "full_sample_sharpe": 1.6165557203853504,
+      "oos_sharpe": 1.5367100606930741,
+      "oos_max_drawdown_magnitude": 0.1361723823214721,
+      "fold_sharpes": [
+        2.159736054483495,
+        0.7513318954186358,
+        2.182377664000298,
+        0.8864714181005408,
+        1.7466961674270172
+      ],
+      "cost_per_hour": 5.759969578039767e-06,
+      "turnover_units": 347.4130104123476,
+      "blocked_member_days": 1812,
+      "member_days": 35664,
+      "common_candidate_member_days": 37135,
+      "risk_unmeasured_oos_bars": 92,
+      "pool_daily_symmetric_difference": 2.172960372960373,
+      "capacity": [
+        {
+          "capital": 5000,
+          "net_sharpe": 1.6209884429960233,
+          "cost_per_hour": 5.6701882109465895e-06,
+          "annualized_cost": 0.049670848727892125
+        },
+        {
+          "capital": 10000,
+          "net_sharpe": 1.6165557203853504,
+          "cost_per_hour": 5.759969578039767e-06,
+          "annualized_cost": 0.050457333503628354
+        },
+        {
+          "capital": 50000,
+          "net_sharpe": 1.5978475552493145,
+          "cost_per_hour": 6.138864908186393e-06,
+          "annualized_cost": 0.053776456595712806
+        },
+        {
+          "capital": 100000,
+          "net_sharpe": 1.5838279461142983,
+          "cost_per_hour": 6.422778519644527e-06,
+          "annualized_cost": 0.056263539832086054
+        }
+      ],
+      "current_rule_scenarios": [
+        {
+          "capital": 5000,
+          "entry_orders": 15,
+          "entry_skip_reasons": {},
+          "participation_capped": 0,
+          "exit_scenarios": [
+            {
+              "price_factor": 1.0,
+              "held": 15,
+              "orders": 15,
+              "skip_reasons": {},
+              "residual_notional": 0.0,
+              "missing_rules": []
+            },
+            {
+              "price_factor": 0.5,
+              "held": 15,
+              "orders": 15,
+              "skip_reasons": {},
+              "residual_notional": 0.0,
+              "missing_rules": []
+            }
+          ]
+        },
+        {
+          "capital": 10000,
+          "entry_orders": 15,
+          "entry_skip_reasons": {},
+          "participation_capped": 0,
+          "exit_scenarios": [
+            {
+              "price_factor": 1.0,
+              "held": 15,
+              "orders": 15,
+              "skip_reasons": {},
+              "residual_notional": 0.0,
+              "missing_rules": []
+            },
+            {
+              "price_factor": 0.5,
+              "held": 15,
+              "orders": 15,
+              "skip_reasons": {},
+              "residual_notional": 0.0,
+              "missing_rules": []
+            }
+          ]
+        },
+        {
+          "capital": 50000,
+          "entry_orders": 15,
+          "entry_skip_reasons": {},
+          "participation_capped": 0,
+          "exit_scenarios": [
+            {
+              "price_factor": 1.0,
+              "held": 15,
+              "orders": 15,
+              "skip_reasons": {},
+              "residual_notional": 0.0,
+              "missing_rules": []
+            },
+            {
+              "price_factor": 0.5,
+              "held": 15,
+              "orders": 15,
+              "skip_reasons": {},
+              "residual_notional": 0.0,
+              "missing_rules": []
+            }
+          ]
+        },
+        {
+          "capital": 100000,
+          "entry_orders": 15,
+          "entry_skip_reasons": {},
+          "participation_capped": 0,
+          "exit_scenarios": [
+            {
+              "price_factor": 1.0,
+              "held": 15,
+              "orders": 15,
+              "skip_reasons": {},
+              "residual_notional": 0.0,
+              "missing_rules": []
+            },
+            {
+              "price_factor": 0.5,
+              "held": 15,
+              "orders": 15,
+              "skip_reasons": {},
+              "residual_notional": 0.0,
+              "missing_rules": []
+            }
+          ]
+        }
+      ],
+      "median_effective_bets": 1.5577179567350266,
+      "median_same_side_correlation": 0.6882799151980257,
+      "blocked_member_day_fraction": 0.05080753701211305,
+      "blocked_common_denominator_fraction": 0.04879493739060186,
+      "research_checks": {
+        "existing_validation_gate": false,
+        "oos_sharpe": false,
+        "drawdown": false,
+        "cost": true,
+        "specific_objective": true
+      },
+      "decision": "REJECT"
+    },
+    "hrp": {
+      "validation_report": "reports/research/health-completion-hrp/tsmom-validation-20261117T164322Z.json",
+      "report_sha256": "6325079647b6014d8d0fd6cd868978f1b478c543b023632652b14a2845b414bd",
+      "portfolio": {
+        "band_entry_multiple": 2.0,
+        "budget_mode": "hrp",
+        "covariance_halflife": 96,
+        "flat_inside_band": true,
+        "garch_fit_bars": 8760,
+        "garch_refit_bars": 720,
+        "hrp_refit_bars": 720,
+        "max_gross": 2.0,
+        "max_scalar": 3.0,
+        "max_weight": 0.15,
+        "min_asset_vol": 0.1,
+        "no_trade_band": 0.005,
+        "no_trade_rel_band": 0.4,
+        "pool_entry_gate": false,
+        "sleeve_max_gross": 0.0,
+        "vol_halflife": 48,
+        "vol_model": "ewma",
+        "vol_target": 0.175
+      },
+      "validation_verdict": "FAIL",
+      "full_sample_sharpe": 1.313070322950346,
+      "oos_sharpe": 1.1156484305690808,
+      "oos_max_drawdown_magnitude": 0.11377470909542287,
+      "fold_sharpes": [
+        1.921093654190109,
+        0.8003016664416376,
+        1.4797545817702882,
+        0.5376354837011884,
+        0.48212918330623894
+      ],
+      "cost_per_hour": 3.5466431104451607e-06,
+      "turnover_units": 255.92097533275825,
+      "blocked_member_days": 15664,
+      "member_days": 37135,
+      "common_candidate_member_days": 37135,
+      "risk_unmeasured_oos_bars": 2150,
+      "pool_daily_symmetric_difference": 0.358974358974359,
+      "capacity": [
+        {
+          "capital": 5000,
+          "net_sharpe": 1.3179147995204537,
+          "cost_per_hour": 3.475292534525955e-06,
+          "annualized_cost": 0.030443562602447367
+        },
+        {
+          "capital": 10000,
+          "net_sharpe": 1.313070322950346,
+          "cost_per_hour": 3.5466431104451607e-06,
+          "annualized_cost": 0.031068593647499608
+        },
+        {
+          "capital": 50000,
+          "net_sharpe": 1.2926233724060912,
+          "cost_per_hour": 3.847756814706336e-06,
+          "annualized_cost": 0.0337063496968275
+        },
+        {
+          "capital": 100000,
+          "net_sharpe": 1.2772997324064463,
+          "cost_per_hour": 4.073387146975786e-06,
+          "annualized_cost": 0.035682871407507886
+        }
+      ],
+      "current_rule_scenarios": [
+        {
+          "capital": 5000,
+          "entry_orders": 1,
+          "entry_skip_reasons": {
+            "BAND_BLOCKS_ENTRY": 17
+          },
+          "participation_capped": 0,
+          "exit_scenarios": [
+            {
+              "price_factor": 1.0,
+              "held": 1,
+              "orders": 1,
+              "skip_reasons": {},
+              "residual_notional": 0.0,
+              "missing_rules": []
+            },
+            {
+              "price_factor": 0.5,
+              "held": 1,
+              "orders": 1,
+              "skip_reasons": {},
+              "residual_notional": 0.0,
+              "missing_rules": []
+            }
+          ]
+        },
+        {
+          "capital": 10000,
+          "entry_orders": 1,
+          "entry_skip_reasons": {
+            "BAND_BLOCKS_ENTRY": 17
+          },
+          "participation_capped": 0,
+          "exit_scenarios": [
+            {
+              "price_factor": 1.0,
+              "held": 1,
+              "orders": 1,
+              "skip_reasons": {},
+              "residual_notional": 0.0,
+              "missing_rules": []
+            },
+            {
+              "price_factor": 0.5,
+              "held": 1,
+              "orders": 1,
+              "skip_reasons": {},
+              "residual_notional": 0.0,
+              "missing_rules": []
+            }
+          ]
+        },
+        {
+          "capital": 50000,
+          "entry_orders": 1,
+          "entry_skip_reasons": {
+            "BAND_BLOCKS_ENTRY": 17
+          },
+          "participation_capped": 0,
+          "exit_scenarios": [
+            {
+              "price_factor": 1.0,
+              "held": 1,
+              "orders": 1,
+              "skip_reasons": {},
+              "residual_notional": 0.0,
+              "missing_rules": []
+            },
+            {
+              "price_factor": 0.5,
+              "held": 1,
+              "orders": 1,
+              "skip_reasons": {},
+              "residual_notional": 0.0,
+              "missing_rules": []
+            }
+          ]
+        },
+        {
+          "capital": 100000,
+          "entry_orders": 1,
+          "entry_skip_reasons": {
+            "BAND_BLOCKS_ENTRY": 17
+          },
+          "participation_capped": 0,
+          "exit_scenarios": [
+            {
+              "price_factor": 1.0,
+              "held": 1,
+              "orders": 1,
+              "skip_reasons": {},
+              "residual_notional": 0.0,
+              "missing_rules": []
+            },
+            {
+              "price_factor": 0.5,
+              "held": 1,
+              "orders": 1,
+              "skip_reasons": {},
+              "residual_notional": 0.0,
+              "missing_rules": []
+            }
+          ]
+        }
+      ],
+      "median_effective_bets": 2.142054001923258,
+      "median_same_side_correlation": 0.6247814859381571,
+      "blocked_member_day_fraction": 0.42181230644944123,
+      "blocked_common_denominator_fraction": 0.42181230644944123,
+      "research_checks": {
+        "existing_validation_gate": false,
+        "oos_sharpe": false,
+        "drawdown": true,
+        "cost": true,
+        "specific_objective": true
+      },
+      "decision": "REJECT"
+    }
+  },
+  "limitations": [
+    "Historical walk-forward samples were previously observed; forward economic evidence is pending.",
+    "Impact coefficients and current exchange rules are assumptions/counterfactuals for historical bars.",
+    "Exit scenarios use fixed equity, final replay target holdings and full fills at stressed prices.",
+    "Hourly observations and overlapping covariance windows are dependent descriptive samples.",
+    "The legacy compact evidence_construction digest omits budget_mode; full portfolio and ledger digests distinguish arms.",
+    "The common blocked-member denominator is the frozen baseline PIT member-day count over identical dates."
+  ]
+}
