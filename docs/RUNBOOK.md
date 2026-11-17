@@ -120,6 +120,12 @@ UNKNOWN沿原host及clientOrderId查询恢复，主备路径设计保留该结�
 ERROR 无治理决定、连续 ERROR 少于三次和事务链检查继续生效。元数据损坏会使检查失败。
 新事故发生后先排查和修复，再由操作者决定是否登记下一轮，不自动移动起点。
 
+安全窗口内的幂等重载会追加“该bar已执行”的SKIPPED元数据。观察轮仅在最近一个保留行是同bar已完成周期、
+事件无治理动作、非dry-run、摘要若有须匹配、原始时间严格递增且仍处于同bar收盘后一个interval内时，
+将该事件单列为restart metadata。此类事件留在原始文件及全历史统计，观察轮note报告其数量。它不延长
+七天跨度或末次完成的新鲜度。真实重复执行、缺失完成凭据的already声明、错误时间、错摘要、带动作事件及
+其他SKIPPED计划周期继续使观察失败。phase正常且skip=true的完整guard周期沿原有完成口径处理。
+
 观察轮另登记 `registry_path` 和 `transaction_anchor`。后者是恢复时核实的registry原文件摘要，
 取 `beidou_governance.promote.digest_of` 的值。本轮首个事务的before必须等于锚点，内部事务链闭合，
 末个after必须等于当前文件摘要。无新事务时当前文件仍须等于锚点。原始事务行的损坏、未来时间、

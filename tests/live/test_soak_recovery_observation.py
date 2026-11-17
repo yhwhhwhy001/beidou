@@ -10,6 +10,7 @@ from click.testing import CliRunner
 
 from beidou_cli.live_cmd import live_soak
 from beidou_governance.promote import digest_of
+from beidou_live.scheduler import ALREADY_REBALANCED_REASON, MISSED_REBALANCE_REASON
 from beidou_live.soak import SoakReading, score, score_observation
 
 START = datetime(2026, 11, 9, 6, tzinfo=UTC)
@@ -145,3 +146,91 @@ def test_invalid_observation_metadata_fails_closed(tmp_path: Path) -> None:
     result = CliRunner().invoke(live_soak, ["--state-dir", str(tmp_path), "--check"])
     assert result.exit_code != 0
     assert "observation.json" in result.output
+
+
+def _restart_metadata(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "at": (datetime.fromisoformat(row["at"]) + timedelta(minutes=5)).isoformat(),
+        "bar_open_ms": row["bar_open_ms"],
+        "phase": "SKIPPED",
+        "orders": [],
+        "reason": ALREADY_REBALANCED_REASON,
+    }
+
+
+def test_restart_metadata_keeps_existing_observation_without_rewriting_history() -> None:
+    rows = _rows()
+    rows[30]["skip"] = True  # A guard-completed cycle still updated last_bar_ms.
+    first = _restart_metadata(rows[30])
+    second = {**first, "at": (datetime.fromisoformat(first["at"]) + timedelta(minutes=5)).isoformat()}
+    augmented = [*rows[:31], first, second, *rows[31:]]
+    original = json.dumps(augmented)
+    result = _observe(augmented)
+    assert result.passes and result.cycles == len(rows) and result.skipped_cycles == 0
+    assert any("2" in note and "restart" in note for note in result.notes)
+    assert json.dumps(augmented) == original
+    assert score(augmented).skipped_cycles == 2
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "orders",
+        "leaving",
+        "quarantined",
+        "risk_ladder",
+        "universe_update",
+        "registry",
+        "construction",
+        "dry_run",
+        "earlier",
+        "future",
+        "old_bar",
+        "late",
+        "phase",
+    ],
+)
+def test_restart_metadata_requires_completed_witness_and_valid_event(fault: str) -> None:
+    rows = _rows()
+    event = _restart_metadata(rows[30])
+    if fault in ("orders", "leaving", "quarantined"):
+        event[fault] = [{"symbol": "BTCUSDT"}]
+    elif fault == "risk_ladder":
+        event[fault] = {"acting": True}
+    elif fault == "universe_update":
+        event[fault] = {"adopted": True}
+    elif fault in ("registry", "construction"):
+        event[fault] = "changed"
+    elif fault == "dry_run":
+        event[fault] = True
+    elif fault == "earlier":
+        event["at"] = rows[29]["at"]
+    elif fault == "future":
+        event["at"] = (START + timedelta(days=8)).isoformat()
+    elif fault == "old_bar":
+        event["bar_open_ms"] = rows[29]["bar_open_ms"]
+    elif fault == "late":
+        event["at"] = (datetime.fromisoformat(rows[30]["at"]) + timedelta(hours=1)).isoformat()
+    else:
+        event["phase"] = "OK"
+    assert not _observe([*rows[:31], event, *rows[31:]]).passes
+
+
+@pytest.mark.parametrize("reason", [ALREADY_REBALANCED_REASON, MISSED_REBALANCE_REASON])
+def test_restart_metadata_cannot_replace_an_unexecuted_cycle(reason: str) -> None:
+    rows = _rows()
+    rows[30].update(phase="SKIPPED", reason=reason)
+    assert not _observe(rows).passes
+
+
+def test_restart_metadata_does_not_extend_freshness_or_observation_duration() -> None:
+    rows = _rows(167)
+    event = _restart_metadata(rows[-1])
+    assert not _observe([*rows, event], now=START + timedelta(days=7)).passes
+    assert not _observe([*rows, event], now=START + timedelta(hours=168, minutes=30)).passes
+
+
+def test_restart_metadata_after_error_is_not_a_completed_cycle_witness() -> None:
+    rows = _rows()
+    rows[30]["phase"] = "ERROR"
+    assert not _observe([*rows[:31], _restart_metadata(rows[30]), *rows[31:]]).passes

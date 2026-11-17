@@ -45,7 +45,7 @@ from itertools import pairwise
 from typing import Any
 
 from beidou_live.health import STUCK_IN_ERROR_STREAK
-from beidou_live.scheduler import NO_WAKE_REASONS
+from beidou_live.scheduler import ALREADY_REBALANCED_REASON, NO_WAKE_REASONS
 
 #: What a cycle must not have done to count as having decided nothing.  Each is a governance action
 #: the loop can take on its own; an ERROR cycle that took one would be KILL-AR-20 failing in practice.
@@ -224,18 +224,58 @@ def score_observation(
         raise ValueError("observation timestamps must include a timezone")
     if not 0 < interval_seconds <= 86_400 or not registry or not construction:
         raise ValueError("observation requires an interval, registry and construction")
-    rows = [row for row in cycles if datetime.fromisoformat(str(row.get("at"))) >= since]
+    window = [row for row in cycles if datetime.fromisoformat(str(row.get("at"))) >= since]
+    rows: list[Mapping[str, Any]] = []
+    previous_stamp: datetime | None = None
+    restart_events, invalid_restart = 0, False
+    for row in window:
+        stamp = datetime.fromisoformat(str(row["at"]))
+        witness = rows[-1] if rows else {}
+        bar = row.get("bar_open_ms")
+        is_restart = row.get("reason") == ALREADY_REBALANCED_REASON
+        canonical = (
+            is_restart
+            and row.get("phase") == "SKIPPED"
+            and not row.get("dry_run")
+            and row.get("orders") == []
+            and not _decided(row)
+            and bool(witness)
+            and witness.get("phase") in (None, "OK")
+            and not witness.get("dry_run")
+            and isinstance(bar, int)
+            and bar == witness.get("bar_open_ms")
+            and previous_stamp is not None
+            and previous_stamp < stamp <= now
+            and 0 <= stamp.timestamp() - bar / 1000 - interval_seconds < interval_seconds
+            and all(
+                key not in row or row[key] == value
+                for key, value in (("registry", registry), ("construction", construction))
+            )
+        )
+        if canonical:
+            restart_events += 1
+        else:
+            rows.append(row)
+            invalid_restart |= is_restart
+        previous_stamp = stamp
     reading = score(
         rows,
         required_days=required_days,
         transactions_closed=transactions_closed,
         no_decision_phases=no_decision_phases,
     )
+    if restart_events:
+        reading = replace(
+            reading,
+            notes=(*reading.notes, f"{restart_events} idempotent restart metadata events retained in raw history"),
+        )
     if not rows:
         return replace(reading, observation_problems=("观察轮尚无完整周期",))
     stamps = [datetime.fromisoformat(str(row["at"])) for row in rows]
     bars = [int(row["bar_open_ms"]) for row in rows]
     problems: list[str] = []
+    if invalid_restart:
+        problems.append("观察轮包含缺少同周期完成凭据或格式无效的重启事件")
     if any(row.get("dry_run") or row.get("phase") not in (None, "OK", "ERROR", "SKIPPED") for row in rows):
         problems.append("观察轮包含演练或未知周期状态")
     if any(
@@ -252,7 +292,7 @@ def score_observation(
     age = (now - stamps[-1]).total_seconds()
     if not 0 <= age <= interval_seconds + 60:
         problems.append("观察轮末次周期已过期或位于未来")
-    if any(row.get("reason") in NO_WAKE_REASONS for row in rows):
+    if any(row.get("phase") == "SKIPPED" or row.get("reason") in NO_WAKE_REASONS for row in rows):
         problems.append("观察轮包含未运行的计划周期")
     completed = [row for row in rows if row.get("phase") not in ("ERROR", "SKIPPED")]
     if any(row.get("registry") != registry or row.get("construction") != construction for row in completed):
