@@ -11,6 +11,7 @@ import random
 import time
 from collections.abc import Mapping
 from typing import Any, Self
+from uuid import uuid4
 
 import httpx
 import pandas as pd
@@ -113,8 +114,9 @@ class PublicClient:
 
     def get(self, path: str, params: Mapping[str, Any] | None = None) -> Any:
         delay = 1.0
+        request_id = uuid4().hex
         for attempt in range(self._max_retries + 1):
-            with NetworkAttempt("GET", self.base_url, path, attempt + 1, self._trust_env) as evidence:
+            with NetworkAttempt("GET", self.base_url, path, attempt + 1, self._trust_env, request_id) as evidence:
                 try:
                     response = self._client.get(path, params=dict(params or {}), extensions={"trace": evidence.trace})
                     evidence.response(response.status_code)
@@ -251,8 +253,9 @@ class AsyncPublicClient:
 
     async def _get(self, path: str, params: Mapping[str, Any] | None = None) -> Any:
         delay = 1.0
+        request_id = uuid4().hex
         for attempt in range(self._max_retries + 1):
-            with NetworkAttempt("GET", self.base_url, path, attempt + 1, self._trust_env) as evidence:
+            with NetworkAttempt("GET", self.base_url, path, attempt + 1, self._trust_env, request_id) as evidence:
                 try:
                     response = await self._client.get(
                         path, params=dict(params or {}), extensions={"trace": evidence.async_trace}

@@ -13,6 +13,7 @@ from contextvars import ContextVar
 from types import TracebackType
 from typing import Any
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 logger = logging.getLogger("beidou.network")
 _readings: ContextVar[list[dict[str, Any]] | None] = ContextVar("network_readings", default=None)
@@ -95,10 +96,19 @@ class NetworkAttempt:
     messages may carry credentials, so they are never copied. Evidence failures cannot change execution.
     """
 
-    def __init__(self, method: str, base_url: str, path: str, attempt: int, trust_env: bool) -> None:
+    def __init__(
+        self,
+        method: str,
+        base_url: str,
+        path: str,
+        attempt: int,
+        trust_env: bool,
+        request_id: str | None = None,
+    ) -> None:
         host = urlsplit(base_url).hostname
         endpoint = urlsplit(path).path
         self.row: dict[str, Any] = {
+            "request_id": request_id or uuid4().hex,
             "method": method,
             "host": host if host in _HOSTS else "other",
             "path": endpoint if endpoint in _PATHS else "other",
@@ -155,6 +165,8 @@ class NetworkAttempt:
 
     def failure(self, error: BaseException) -> None:
         kind = _failure_kind(error)
+        if kind == "other" and (self.row.get("status_code") or 0) >= 400:
+            kind = "venue_http"
         if kind == "dns_tcp" and self.row.get("failed_phase") == "tls":
             kind = "tls"
         self.row.update(outcome="error", error_class=type(error).__name__, failure_kind=kind)
@@ -173,7 +185,10 @@ class NetworkAttempt:
     ) -> None:
         try:
             if error is not None:
-                self.failure(error)
+                if type(error).__name__ == "CancelledError" and self.row.get("failure_kind"):
+                    self.row["completion_error_class"] = "CancelledError"
+                else:
+                    self.failure(error)
                 if type(error).__name__ in {"OrderOutcomeUnknown", "CancelledError"}:
                     self.row["outcome"] = "unknown" if type(error).__name__ == "OrderOutcomeUnknown" else "cancelled"
             elapsed = max(0.0, (time.monotonic() - self._started) * 1000)

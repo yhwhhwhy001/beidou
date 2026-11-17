@@ -37,6 +37,7 @@ def test_sync_public_records_each_retry_and_redacts_request(caplog: pytest.LogCa
         assert client.get("/fapi/v1/time", {"signature": "sensitive-canary-do-not-log"}) == {"serverTime": 7}
     rows = readings(caplog)
     assert [r["attempt"] for r in rows] == [1, 2]
+    assert rows[0]["request_id"] == rows[1]["request_id"]
     assert [r["outcome"] for r in rows] == ["retry", "ok"]
     assert rows[0]["status_code"] == 503
     assert rows[0]["phases_ms"]["dns_tcp"] >= 0

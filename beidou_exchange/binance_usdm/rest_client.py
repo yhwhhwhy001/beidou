@@ -18,6 +18,7 @@ import time
 from collections.abc import Mapping
 from typing import Any
 from urllib.parse import urlencode, urlsplit
+from uuid import uuid4
 
 import httpx
 
@@ -125,6 +126,7 @@ class BinanceRestClient:
         mutating = method in {"POST", "PUT", "DELETE"}
         delay = 0.5
         last_error: Exception | None = None
+        request_id = uuid4().hex
         for attempt in range(self._max_retries + 1):
             if mutating:
                 if self._guard is not None:
@@ -134,7 +136,7 @@ class BinanceRestClient:
                     check()
             payload = self._sign(params) if signed else {k: v for k, v in params.items() if v is not None}
             retry_after: float | None = None
-            with NetworkAttempt(method, self.rest_url, path, attempt + 1, self._trust_env) as evidence:
+            with NetworkAttempt(method, self.rest_url, path, attempt + 1, self._trust_env, request_id) as evidence:
                 try:
                     if method == "GET":
                         response = await self._client.get(

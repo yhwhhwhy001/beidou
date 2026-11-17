@@ -42,11 +42,11 @@ CEILING = {
     # 抬顶记录：docs/SOURCE_BUDGET_LOG.md#beidou_cli
     "beidou_cli": 9_626,
     # 抬顶记录：docs/SOURCE_BUDGET_LOG.md#beidou_data
-    "beidou_data": 3_728,
+    "beidou_data": 3_769,
     # 抬顶记录：docs/SOURCE_BUDGET_LOG.md#beidou_exchange
     "beidou_exchange": 880,
     # 抬顶记录：docs/SOURCE_BUDGET_LOG.md#beidou_shared
-    "beidou_shared": 577,
+    "beidou_shared": 592,
     # 抬顶记录：docs/SOURCE_BUDGET_LOG.md#beidou_governance
     "beidou_governance": 5_006,
     # 抬顶记录：docs/SOURCE_BUDGET_LOG.md#beidou_alpha

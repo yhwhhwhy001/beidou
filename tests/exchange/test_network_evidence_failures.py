@@ -62,6 +62,7 @@ async def test_backoff_cancellation_retains_attempt_and_budget(caplog):
                 await client.server_time_ms()
             row = network_readings()[0]
             assert row["outcome"] == "cancelled"
+            assert row["failure_kind"] == "venue_http"
             assert row["retry_after_seconds"] == 10
             assert row["backoff_elapsed_ms"] < 500
     finally:
@@ -110,4 +111,74 @@ async def test_signed_retry_then_success_and_retry_after_reset(monkeypatch, capl
     assert len(rows) == 3 and rows[0]["retry_after_seconds"] == 2
     assert rows[1]["retry_after_seconds"] is None and rows[1]["failure_kind"] == "pool_wait"
     assert rows[2]["outcome"] == "ok"
+    assert len({row["request_id"] for row in rows}) == 1
     assert all("private" not in json.dumps(row) for row in rows)
+
+
+@pytest.mark.asyncio
+async def test_http_status_failure_keeps_venue_category():
+    client = AsyncPublicClient(max_retries=0)
+    await client._client.aclose()
+    client._client = httpx.AsyncClient(
+        base_url=client.base_url, transport=httpx.MockTransport(lambda request: httpx.Response(503))
+    )
+    try:
+        with capture_network():
+            with pytest.raises(httpx.HTTPStatusError):
+                await client.server_time_ms()
+            row = network_readings()[0]
+            assert row["failure_kind"] == "venue_http" and row["status_code"] == 503
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_same_endpoint_retry_chains_have_distinct_ids(monkeypatch):
+    counts = {}
+    original_sleep = asyncio.sleep
+
+    async def no_wait(seconds):
+        await original_sleep(0)
+
+    async def handle(request):
+        symbol = request.url.params["symbol"]
+        counts[symbol] = counts.get(symbol, 0) + 1
+        await original_sleep(0)
+        return httpx.Response(503 if counts[symbol] == 1 else 200, json={"value": symbol})
+
+    monkeypatch.setattr("beidou_data.binance_public.asyncio.sleep", no_wait)
+    client = AsyncPublicClient(max_retries=1, trust_env=False)
+    await client._client.aclose()
+    client._client = httpx.AsyncClient(base_url=client.base_url, transport=httpx.MockTransport(handle))
+    try:
+        with capture_network():
+            await asyncio.gather(
+                client.get("/fapi/v1/klines", {"symbol": "A"}),
+                client.get("/fapi/v1/klines", {"symbol": "B"}),
+            )
+            rows = network_readings()
+    finally:
+        await client.aclose()
+    ids = {row["request_id"] for row in rows}
+    assert len(ids) == 2 and len(rows) == 4
+    assert all(sorted(row["attempt"] for row in rows if row["request_id"] == key) == [1, 2] for key in ids)
+
+
+@pytest.mark.asyncio
+async def test_proxy_error_survives_cancellation_during_backoff():
+    def fail(request):
+        raise httpx.ProxyError("private")
+
+    client = AsyncPublicClient(trust_env=False)
+    await client._client.aclose()
+    client._client = httpx.AsyncClient(base_url=client.base_url, transport=httpx.MockTransport(fail))
+    try:
+        with capture_network():
+            with pytest.raises(TimeoutError), read_budget(0.02):
+                await client.server_time_ms()
+            row = network_readings()[0]
+            assert row["outcome"] == "cancelled"
+            assert row["error_class"] == "ProxyError" and row["failure_kind"] == "proxy_connect"
+            assert row["completion_error_class"] == "CancelledError"
+    finally:
+        await client.aclose()

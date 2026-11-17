@@ -23,6 +23,9 @@ DNS超时可以返回，TCP逐地址使用剩余预算，TLS沿原host进行SNI�
 wall与monotonic差仅提供暂停/时钟异常线索，宿主休眠归因继续核对pmset日志。原始trace内容及签名参数
 属于脱敏边界，证据字段只保存受限类别与数值。单周期最多内嵌1024次尝试，完整尝试按INFO写入现有进程日志。
 
+每次逻辑HTTP调用分配随机request_id，其重试共享该标识，以区分同周期同endpoint的并发请求。
+退避被取消时保留进入退避的原始失败类别，并单列completion_error_class及cancelled结果。
+
 主路径使用profile配置的官方venue host及trust_env=false。备选为同一官方host通过系统HTTP代理发现的
 人工诊断路径，本机已观测127.0.0.1:1082；其节点和TUN出口可能与主路径共享。主备HTTP可达性应分别实测，
 不能从应用层选路推导独立ISP。备选路径的启用须按现有安全窗口、构造测试、配置证据和授权执行。周期内

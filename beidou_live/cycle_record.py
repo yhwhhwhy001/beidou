@@ -33,6 +33,7 @@ from typing import Any
 #: writes it, because "which writer owns this key" is the question a reader most often needs answered.
 KEYS: dict[str, str] = {
     "timing": "cycle start, read/plan boundaries and the stage reached on failure",
+    "network": "bounded HTTP phase/retry evidence; request_id joins attempts; raw transport inputs excluded",
     # --- identity and timing -------------------------------------------------------------------
     "at": "when the row was appended (added by `StateStore._append`, not by the engine)",
     "bar_open_ms": "the closed bar this cycle decided on",
