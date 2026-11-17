@@ -89,6 +89,7 @@ class BinanceRestClient:
         self.used_weight = 0
         self.consecutive_transport_failures = 0
         self._weight_warned = False
+        self._retry_not_before = 0.0
 
     async def aclose(self) -> None:
         await self._client.aclose()
@@ -129,6 +130,8 @@ class BinanceRestClient:
         last_error: Exception | None = None
         request_id = uuid4().hex
         for attempt in range(self._max_retries + 1):
+            if time.monotonic() < self._retry_not_before:
+                raise VenueError("venue Retry-After window is still active", retryable=False)
             check = submission_check.get()
             if mutating:
                 if self._guard is not None:
@@ -233,6 +236,8 @@ class BinanceRestClient:
                 )
                 or 2.0
             )
+            if status in {418, 429} and retry_after > MAX_RETRY_BACKOFF_SECONDS:
+                self._retry_not_before = max(self._retry_not_before, time.monotonic() + retry_after)
             return self._Outcome(
                 error=VenueError(f"HTTP {status}: {message}", code=code or status, retryable=True),
                 retry_after=retry_after,

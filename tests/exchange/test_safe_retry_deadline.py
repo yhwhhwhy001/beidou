@@ -108,3 +108,30 @@ async def test_unbudgeted_recovery_rejects_excessive_retry_wait_without_early_re
         assert calls == [method]
     finally:
         await client.aclose()
+
+
+async def test_recovery_poll_cannot_bypass_a_server_retry_after_window():
+    calls = []
+
+    def handle(request):
+        calls.append(request.method)
+        if len(calls) == 1:
+            return httpx.Response(400, json={"code": -2013})
+        if request.method == "POST":
+            return httpx.Response(503)
+        return httpx.Response(429, headers={"Retry-After": "86400"}, json={"code": -1003})
+
+    client = BinanceRestClient(
+        "https://demo-fapi.binance.com", "fixture", "fixture", transport=httpx.MockTransport(handle)
+    )
+    try:
+        report = await asyncio.wait_for(
+            execute_order(
+                BinanceUsdmVenue(client), planned(), SimpleNamespace(sleep=asyncio.sleep), poll_interval_seconds=0
+            ),
+            0.2,
+        )
+        assert report.status == "UNKNOWN"
+        assert calls == ["GET", "POST", "GET"]
+    finally:
+        await client.aclose()

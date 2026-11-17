@@ -121,7 +121,9 @@ async def _poll(
         await clock.sleep(interval)
         try:
             latest = await venue.query_order(order.symbol, order.client_order_id)
-        except VenueError:
+        except VenueError as exc:
+            if not exc.retryable:
+                break
             continue
         if latest is not None and (found is None or latest.executed_qty >= found.executed_qty):
             found = latest
