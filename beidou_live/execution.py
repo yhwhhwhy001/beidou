@@ -49,7 +49,7 @@ async def execute_order(
     if before_submit is not None:
         before_submit()
     # Once submission starts, its result is reconciled under the venue's finite query policy.
-    with read_budget(None), checked_submission(None):
+    with checked_submission(None), read_budget(None):
         try:
             with checked_submission(before_submit):
                 ack: OrderAck | None = await venue.place_order(request)
@@ -63,9 +63,20 @@ async def execute_order(
             latest = await _poll(venue, order, clock, poll_attempts, poll_interval_seconds, until_terminal=True)
             ack = latest or ack
             if not ack.is_terminal:
-                canceled = await venue.cancel_order(order.symbol, order.client_order_id)
-                final = await venue.query_order(order.symbol, order.client_order_id)
+                canceled = final = None
+                recovery_errors = []
+                try:
+                    canceled = await venue.cancel_order(order.symbol, order.client_order_id)
+                except VenueError as exc:
+                    recovery_errors.append(f"cancel: {exc}")
+                try:
+                    final = await venue.query_order(order.symbol, order.client_order_id)
+                except VenueError as exc:
+                    recovery_errors.append(f"final query: {exc}")
                 ack = final or canceled or ack
+                if not ack.is_terminal:
+                    detail = "; ".join(recovery_errors) or "final query did not confirm a terminal order"
+                    return ExecutionReport(order, "UNKNOWN", ack, detail)
         assert ack is not None
         ack = await _resolve_fill_price(venue, order, ack)
         return ExecutionReport(order, _status_of(ack), ack)
@@ -92,7 +103,11 @@ async def _poll(
     found: OrderAck | None = None
     for _ in range(max(1, attempts)):
         await clock.sleep(interval)
-        found = await venue.query_order(order.symbol, order.client_order_id)
+        try:
+            latest = await venue.query_order(order.symbol, order.client_order_id)
+        except VenueError:
+            continue
+        found = latest or found
         if found is not None and (not until_terminal or found.is_terminal):
             return found
     return found

@@ -94,15 +94,19 @@ live_check() {
 }
 failed=0
 loop_checks() {
-  local check output
+  local check output diagnostics
+  diagnostics="$(mktemp)" || { failed=1; echo "[$(stamp)] FAIL check diagnostics creation"; return; }
   for check in status verify; do
-    if output="$(live_check "$check" 2>&1)"; then
+    if output="$(live_check "$check" 2>"$diagnostics")"; then
+      cat "$diagnostics" >&2
       echo "[$(stamp)] ok   ${PREFIX:-}${check}$(reading "$check" "$output")"
     else
       failed=1
-      notify "${PREFIX:-}${check}" "$(echo "$output" | tail -n 3 | tr '\n' ' ')"
+      cat "$diagnostics" >&2
+      notify "${PREFIX:-}${check}" "$(printf '%s\n' "$output"; cat "$diagnostics")"
     fi
   done
+  rm -f "$diagnostics"
 }
 loop_checks
 # The plists launchd actually reads.  `deploy/com.beidou.paper-l3.plist` carried `--paper` inside an XML
