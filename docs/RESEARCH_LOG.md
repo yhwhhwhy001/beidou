@@ -21965,3 +21965,30 @@ lag检查退出0。
 plist解析和membership通过。status因同两次旧ERROR、92%成功率失败。日报保留M-Q03的两根失败周期及
 JCT/Q持续入场阻断复议提示，报告其已自行告警。soak读取新since，输出1周期、0 ERROR、0 SKIPPED、链closed，
 只因观察时长不足而失败。此次验收记录上述实际红灯，完整系统与七天观察验收继续以既有判据执行。
+
+## 2026-11-18 · T8 容量与集中度比较预登记
+
+操作者要求补齐健康修复方案的未完成项。本节在读取下列比较结果前提交。此前对JCT/Q小目标及共同空头
+方向的诊断属于已知探索。本轮固定历史截止2026-11-17 00:00Z，使用冻结数据副本及其manifest，完整保留
+现有研究历史已被观察的事实。历史walk-forward输出标记为复用样本，前向窗口从本协议提交后的首根完整
+小时开始登记，实际前向记录另行累计。
+
+固定三臂，逐臂完整报告结果。A为当前Demo构造；B仅将pool_entry_gate设True，使用现有逐日forward gate
+重建PIT成员表；C仅将budget_mode设hrp、hrp_refit_bars固定720，其余保持当前值。信号固定tsmom、
+crowding_window=72，min_history沿当前profile。B使用可得候选数据，缺失数据及当前exchangeInfo规则的
+时间局限逐项报告。HRP只读取决策时已闭合数据，成交沿现有下一bar执行模型。
+
+每臂调用既有research validate，单格grid、charge=1，共计3行trial账。prior-trials=172，5 folds、
+min_train=4000、purge=1442、embargo=1442、6 CPCV groups、funding/exits/guards均开启，
+open_to_close，统一capital=10000用于既有冲击模型。日期范围及费用配置逐臂一致。单格参数不作择优，
+所有失败、缺数据及未通过结果照实保留。成本和滑点压力沿现有validate输出，容量附加读数固定
+5000、10000、50000、100000 USDT，作为同一权重流的成本敏感性报告。
+
+比较覆盖净收益、walk-forward分折风险、回撤、成本与换手、有效下注和持仓相关、可执行目标及阻断成员日、
+池换手、在零目标与价格下跌场景中的退出能力。最小名义与stepSize的账户规模映射使用当前规则快照，
+明确其为当前规则反事实。退出分析复用现有rebalancer，报告订单截断、残余仓位及BAND_BLOCKS_EXIT。
+
+研究筛选规则固定为既有validation门通过，候选历史OOS净Sharpe至少为A减0.10，最大回撤不超过A的1.10倍，
+单位时间成本不超过A的1.25倍。B另要求阻断成员日比例至少下降20%，C另要求中位有效下注至少增加10%。
+缺少可比数据或条件未满足即REVIEW/REJECT，不以放宽带宽或提高杠杆达标。全部三臂报告，任一新候选的
+采纳沿现有治理与部署门进行，交易构造的现有观察证据按其实际指纹核验。
