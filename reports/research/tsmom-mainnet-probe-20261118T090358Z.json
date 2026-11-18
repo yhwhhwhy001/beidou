@@ -1,0 +1,38 @@
+{
+  "measured_at": "2026-11-18T09:05:48+00:00",
+  "commit": "4f5a175e",
+  "universe": "pit",
+  "vol_target": 0.5,
+  "fractions": {},
+  "panel": {
+    "start": "2021-01-31 01:00:00+00:00",
+    "end": "2026-09-07 16:00:00+00:00",
+    "bars": 49080
+  },
+  "symbols": 215,
+  "books": {
+    "main": {
+      "annual_sigma": 0.4707471331501813,
+      "sigma_30d": 0.10968219820707484,
+      "quantile_228": -0.15295074686218635,
+      "windows": 48361,
+      "thresholds": {
+        "in_force": {
+          "max_loss": 0.153,
+          "in_sigma_30d": 1.394939219864496,
+          "p_window_at_or_below": 0.022766278612931908
+        },
+        "rule_today": {
+          "max_loss": 0.153,
+          "in_sigma_30d": 1.394939219864496,
+          "p_window_at_or_below": 0.022766278612931908
+        },
+        "queued_0912": {
+          "max_loss": 0.112,
+          "in_sigma_30d": 1.0211319779400232,
+          "p_window_at_or_below": 0.048137962407725235
+        }
+      }
+    }
+  }
+}

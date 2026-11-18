@@ -1,0 +1,1027 @@
+{
+  "against_basket": {
+    "bars": 46800,
+    "basis": {
+      "basket": "equal weight, zero cost, rebalanced every bar: a volatile basket's compounded return is mostly drag, so compare Sharpe, not return",
+      "conditional": "exposure is the book's own net exposure, so this fit counts the signal's timing as beta; whether the book is passive market exposure is the constant fit",
+      "returns": "simple per-bar returns; the live D-045 page regresses log returns",
+      "signal_state": "signs of the executed positions, flat bars included; the live page counts the signal's +/-1"
+    },
+    "basket": "pit members at each bar",
+    "basket_leg": {
+      "cagr": -0.41201601471590293,
+      "max_drawdown": -0.9789289645694683,
+      "return": -0.9414073596637116,
+      "sharpe": -0.18866349285897152
+    },
+    "book": {
+      "cagr": 1.060540261968416,
+      "max_drawdown": -0.33566080507182594,
+      "return": 46.58097092364448,
+      "sharpe": 1.7282787760386797
+    },
+    "btc_buy_and_hold": {
+      "cagr": 0.13707078341074488,
+      "max_drawdown": -0.7727097974916175,
+      "return": 0.9862907113785029,
+      "sharpe": 0.5069966353330306
+    },
+    "conditional": {
+      "alpha_bps_per_bar": 0.5255105290145767,
+      "alpha_t": 4.035062778591903,
+      "beta": 0.8058067295401614,
+      "beta_t": 77.86113612208301,
+      "nw_covers_intended_horizon": true,
+      "nw_lags": 48
+    },
+    "constant": {
+      "alpha_bps_per_bar": 0.9477294948321868,
+      "alpha_t": 4.02100475225424,
+      "beta": -0.06870825602666751,
+      "beta_t": -3.4021904817195243,
+      "nw_covers_intended_horizon": true,
+      "nw_lags": 48
+    },
+    "enforced": false,
+    "signal_state": {
+      "all_long_share": 0.10491452991452992,
+      "all_short_share": 0.026047008547008546,
+      "flat_share": 0.0,
+      "gross_exposure_mean": 1.251093658149832,
+      "net_exposure_mean": -0.031092948605830766,
+      "two_sided_share": 0.8690384615384615
+    }
+  },
+  "best_key_oos_sharpe": 1.7282787760386797,
+  "best_params": {
+    "conviction_mode": "sign",
+    "crowding_cut": 0.7,
+    "crowding_penalty": 0.5,
+    "crowding_window": 72,
+    "entry_threshold": 0.2,
+    "horizon_weights": [
+      0.2,
+      0.3,
+      0.5
+    ],
+    "horizons": [
+      168,
+      336,
+      720
+    ],
+    "momentum_mode": "fixed",
+    "persistence_weight": 0.1,
+    "return_scale": 0.2,
+    "return_weight": 0.4,
+    "slope_scale": 0.01,
+    "slope_weight": 0.25,
+    "vol_window": 400
+  },
+  "best_params_selected_by": "pre-registered rule (--select)",
+  "book_guards": {
+    "daily_loss_pause": -0.05,
+    "max_gross": 2.0,
+    "max_weight": 0.15
+  },
+  "concentration": {
+    "basis": {
+      "leave_one_out": "one symbol's net column dropped; nothing re-priced, weights not renormalised, guards and exits not replayed, so the error has no known sign",
+      "units": "sums of per-bar simple net returns, not compounded; a share exceeds 100% when other names lost"
+    },
+    "enforced": false,
+    "full_sample": {
+      "net_pnl_total": 5.0769304650780445,
+      "top": [
+        [
+          "SOLUSDT",
+          0.4195523441448138
+        ],
+        [
+          "DOGEUSDT",
+          0.41799182458248063
+        ],
+        [
+          "BNBUSDT",
+          0.40365525419759113
+        ]
+      ],
+      "top1_share": 0.0826389778293653,
+      "top3_share": 0.24447831843720266
+    },
+    "oos": {
+      "leave_one_out_min_sharpe": 1.6681770222494423,
+      "leave_one_out_min_without": "APEUSDT",
+      "net_pnl_total": 4.494934195297556,
+      "sharpe": 1.7282787760386797,
+      "top": [
+        [
+          "SOLUSDT",
+          0.41146886001174865
+        ],
+        [
+          "DOGEUSDT",
+          0.3783052821319639
+        ],
+        [
+          "BTCUSDT",
+          0.3775025313193818
+        ]
+      ],
+      "top1_share": 0.09154057481914042,
+      "top3_share": 0.25968715508321766
+    }
+  },
+  "cost_break_even": {
+    "basis": {
+      "full_sample": "the series cost_stress prices",
+      "multiple": "on turnover_bps and carry_bps_per_bar together, as cost_stress; funding and impact unscaled",
+      "oos": "the series cost_stress_gate prices: best_key re-priced, on common_index, fold test slices",
+      "zero_of": "mean per-bar net return, i.e. the Sharpe's zero: not D-028's threshold, not compounded return"
+    },
+    "full_sample": {
+      "converged": true,
+      "cost_per_multiple": 7.225932373729641e-06,
+      "linear_estimate": 14.830682452488826,
+      "mean_net_at_multiple": -2.3493892745512663e-20,
+      "multiple": 14.82099370906832,
+      "repricings": 3
+    },
+    "oos": {
+      "converged": true,
+      "cost_per_multiple": 7.339389031625062e-06,
+      "linear_estimate": 14.086321225072995,
+      "mean_net_at_multiple": 7.11681426041767e-21,
+      "multiple": 14.067749165136526,
+      "repricings": 3
+    }
+  },
+  "cost_stress": {
+    "x1": 1.786404208495805,
+    "x1.5": 1.7219273774005515,
+    "x2": 1.6571678701371972
+  },
+  "cost_stress_gate": {
+    "x1": {
+      "clears": true,
+      "margin": 0.1593883568729757,
+      "oos_sharpe": 1.7282787760386797,
+      "threshold": 1.568890419165704
+    },
+    "x1.5": {
+      "clears": true,
+      "margin": 0.09332193009284628,
+      "oos_sharpe": 1.6623487124307113,
+      "threshold": 1.569026782337865
+    },
+    "x2": {
+      "clears": true,
+      "margin": 0.026947482926666932,
+      "oos_sharpe": 1.596112959810319,
+      "threshold": 1.569165476883652
+    }
+  },
+  "costs": {
+    "carry_bps_per_bar": 0.0,
+    "turnover_bps": 7.0,
+    "use_funding": true
+  },
+  "cpcv": {
+    "chosen": [
+      "conviction_mode=sign|crowding_cut=0.7|crowding_penalty=0.5|crowding_window=72|entry_threshold=0.2|horizon_weights=[0.2, 0.3, 0.5]|horizons=[168, 336, 720]|momentum_mode=fixed|persistence_weight=0.1|return_scale=0.2|return_weight=0.4|slope_scale=0.01|slope_weight=0.25|vol_window=400",
+      "conviction_mode=sign|crowding_cut=0.7|crowding_penalty=0.5|crowding_window=72|entry_threshold=0.2|horizon_weights=[0.2, 0.3, 0.5]|horizons=[168, 336, 720]|momentum_mode=fixed|persistence_weight=0.1|return_scale=0.2|return_weight=0.4|slope_scale=0.01|slope_weight=0.25|vol_window=400",
+      "conviction_mode=sign|crowding_cut=0.7|crowding_penalty=0.5|crowding_window=72|entry_threshold=0.2|horizon_weights=[0.2, 0.3, 0.5]|horizons=[168, 336, 720]|momentum_mode=fixed|persistence_weight=0.1|return_scale=0.2|return_weight=0.4|slope_scale=0.01|slope_weight=0.25|vol_window=400",
+      "conviction_mode=sign|crowding_cut=0.7|crowding_penalty=0.5|crowding_window=72|entry_threshold=0.2|horizon_weights=[0.2, 0.3, 0.5]|horizons=[168, 336, 720]|momentum_mode=fixed|persistence_weight=0.1|return_scale=0.2|return_weight=0.4|slope_scale=0.01|slope_weight=0.25|vol_window=400",
+      "conviction_mode=sign|crowding_cut=0.7|crowding_penalty=0.5|crowding_window=72|entry_threshold=0.2|horizon_weights=[0.2, 0.3, 0.5]|horizons=[168, 336, 720]|momentum_mode=fixed|persistence_weight=0.1|return_scale=0.2|return_weight=0.4|slope_scale=0.01|slope_weight=0.25|vol_window=400",
+      "conviction_mode=sign|crowding_cut=0.7|crowding_penalty=0.5|crowding_window=72|entry_threshold=0.2|horizon_weights=[0.2, 0.3, 0.5]|horizons=[168, 336, 720]|momentum_mode=fixed|persistence_weight=0.1|return_scale=0.2|return_weight=0.4|slope_scale=0.01|slope_weight=0.25|vol_window=400",
+      "conviction_mode=sign|crowding_cut=0.7|crowding_penalty=0.5|crowding_window=72|entry_threshold=0.2|horizon_weights=[0.2, 0.3, 0.5]|horizons=[168, 336, 720]|momentum_mode=fixed|persistence_weight=0.1|return_scale=0.2|return_weight=0.4|slope_scale=0.01|slope_weight=0.25|vol_window=400",
+      "conviction_mode=sign|crowding_cut=0.7|crowding_penalty=0.5|crowding_window=72|entry_threshold=0.2|horizon_weights=[0.2, 0.3, 0.5]|horizons=[168, 336, 720]|momentum_mode=fixed|persistence_weight=0.1|return_scale=0.2|return_weight=0.4|slope_scale=0.01|slope_weight=0.25|vol_window=400",
+      "conviction_mode=sign|crowding_cut=0.7|crowding_penalty=0.5|crowding_window=72|entry_threshold=0.2|horizon_weights=[0.2, 0.3, 0.5]|horizons=[168, 336, 720]|momentum_mode=fixed|persistence_weight=0.1|return_scale=0.2|return_weight=0.4|slope_scale=0.01|slope_weight=0.25|vol_window=400",
+      "conviction_mode=sign|crowding_cut=0.7|crowding_penalty=0.5|crowding_window=72|entry_threshold=0.2|horizon_weights=[0.2, 0.3, 0.5]|horizons=[168, 336, 720]|momentum_mode=fixed|persistence_weight=0.1|return_scale=0.2|return_weight=0.4|slope_scale=0.01|slope_weight=0.25|vol_window=400",
+      "conviction_mode=sign|crowding_cut=0.7|crowding_penalty=0.5|crowding_window=72|entry_threshold=0.2|horizon_weights=[0.2, 0.3, 0.5]|horizons=[168, 336, 720]|momentum_mode=fixed|persistence_weight=0.1|return_scale=0.2|return_weight=0.4|slope_scale=0.01|slope_weight=0.25|vol_window=400",
+      "conviction_mode=sign|crowding_cut=0.7|crowding_penalty=0.5|crowding_window=72|entry_threshold=0.2|horizon_weights=[0.2, 0.3, 0.5]|horizons=[168, 336, 720]|momentum_mode=fixed|persistence_weight=0.1|return_scale=0.2|return_weight=0.4|slope_scale=0.01|slope_weight=0.25|vol_window=400",
+      "conviction_mode=sign|crowding_cut=0.7|crowding_penalty=0.5|crowding_window=72|entry_threshold=0.2|horizon_weights=[0.2, 0.3, 0.5]|horizons=[168, 336, 720]|momentum_mode=fixed|persistence_weight=0.1|return_scale=0.2|return_weight=0.4|slope_scale=0.01|slope_weight=0.25|vol_window=400",
+      "conviction_mode=sign|crowding_cut=0.7|crowding_penalty=0.5|crowding_window=72|entry_threshold=0.2|horizon_weights=[0.2, 0.3, 0.5]|horizons=[168, 336, 720]|momentum_mode=fixed|persistence_weight=0.1|return_scale=0.2|return_weight=0.4|slope_scale=0.01|slope_weight=0.25|vol_window=400",
+      "conviction_mode=sign|crowding_cut=0.7|crowding_penalty=0.5|crowding_window=72|entry_threshold=0.2|horizon_weights=[0.2, 0.3, 0.5]|horizons=[168, 336, 720]|momentum_mode=fixed|persistence_weight=0.1|return_scale=0.2|return_weight=0.4|slope_scale=0.01|slope_weight=0.25|vol_window=400"
+    ],
+    "fraction_negative": 0.0,
+    "oos_sharpe_mean": 1.788671954919324,
+    "oos_sharpe_min": 1.3998418241973372,
+    "oos_sharpe_q05": 1.4369347623213147,
+    "paths": 15
+  },
+  "cpcv_groups": 6,
+  "dataset": {
+    "digest": "c4a4b47b2bfe6361",
+    "funding": {
+      "bytes": 28884562,
+      "fingerprint": "cca026277a8a0901",
+      "symbols": 327
+    },
+    "interval": "1h",
+    "kind": "dataset-manifest",
+    "klines": {
+      "bytes": 1054404100,
+      "fingerprint": "fa704dc274f3aeeb",
+      "symbols": 879
+    },
+    "membership": {
+      "file": {
+        "bytes": 461490
+      },
+      "first": "2021-01-31 00:00:00+00:00",
+      "last": "2026-11-16 00:00:00+00:00",
+      "mean_size": 17.5496,
+      "median_gap_hours": 24.0,
+      "refreshes": 2116,
+      "symbols": 927,
+      "union": 215
+    },
+    "root": ".beidou/research-snapshot",
+    "universe": {
+      "count": 18,
+      "fingerprint": "19e73e88042218f2",
+      "selected_at_ms": 1794963631833,
+      "source": "live-refresh"
+    },
+    "version": 2
+  },
+  "embargo": 1442,
+  "evidence_construction": "4fbc028ea0bfc55e",
+  "execution": "open_to_close",
+  "execution_comparison": {
+    "annualized_sharpe": 1.7683976644212454,
+    "annualized_sharpe_gross": 1.9052190598982468,
+    "average_absolute_exposure": 1.208153338117438,
+    "bars": 50800,
+    "cost_share_of_gross": 0.07196115524358909,
+    "execution": "close_to_close",
+    "gross_return": 111.17233715986514,
+    "guards": {
+      "bars": 50800,
+      "daily_loss_pause_bars": 266,
+      "gross_capped_bars": 2252,
+      "liquidation_touches": 0,
+      "min_margin_buffer": 97.88212687949267,
+      "replayed": true
+    },
+    "hit_rate": 0.5114173228346457,
+    "kurtosis": 23.05477232814063,
+    "max_drawdown": -0.3384298814651454,
+    "net_return": 74.98267596375234,
+    "nonzero_target_bars": 50800,
+    "risk_free_rate": 0.0,
+    "skew": 0.36052381219401836,
+    "sortino": 2.556758235701483,
+    "turnover_units": 525.4634535584155
+  },
+  "exits": {
+    "bars_per_day": 24,
+    "cooldown_bars": 24,
+    "min_unit": 0.005,
+    "regime_er_cut": 0.05,
+    "regime_side": "low",
+    "regime_tp_scale": 0.5,
+    "regime_window": 0,
+    "stale_carry_bars": 2,
+    "stop_loss": 6.0,
+    "stop_loss_price_cap": 0.0,
+    "take_profit": 6.0,
+    "trailing_activate": 0.0,
+    "trailing_stop": 0.0,
+    "unit_mode": "entry",
+    "vol_halflife": 48
+  },
+  "folds": 5,
+  "full_sample": {
+    "annualized_sharpe": 1.786404208495805,
+    "annualized_sharpe_gross": 1.923253051844124,
+    "average_absolute_exposure": 1.208153338117438,
+    "bars": 50800,
+    "cagr_caliber": "full-sample drift of the selected book, not the honest-drift bootstrap CAGR median the k decision reads beside vol_target in config/live.demo.yaml",
+    "cagr_full_sample": 1.1286343284707463,
+    "calmar_full_sample": 3.3624251369749225,
+    "cost_share_of_gross": 0.07129804170945199,
+    "gross_return": 116.99407984642394,
+    "guards": {
+      "bars": 50800,
+      "daily_loss_pause_bars": 265,
+      "gross_capped_bars": 2252,
+      "liquidation_touches": 0,
+      "min_margin_buffer": 97.89453996883054,
+      "replayed": true
+    },
+    "hit_rate": 0.5110433070866142,
+    "kurtosis": 23.02134079085967,
+    "max_drawdown": -0.3356608050718257,
+    "net_return": 78.92571358618133,
+    "nonzero_target_bars": 50800,
+    "payoff_ratio_bar": 1.012296655115353,
+    "risk_free_rate": 0.0,
+    "skew": 0.36029086655817255,
+    "sortino": 2.583272219379314,
+    "turnover_units": 525.4634535584155
+  },
+  "full_sample_argmax_params": {
+    "conviction_mode": "sign",
+    "crowding_cut": 0.7,
+    "crowding_penalty": 0.5,
+    "crowding_window": 72,
+    "entry_threshold": 0.2,
+    "horizon_weights": [
+      0.2,
+      0.3,
+      0.5
+    ],
+    "horizons": [
+      168,
+      336,
+      720
+    ],
+    "momentum_mode": "fixed",
+    "persistence_weight": 0.1,
+    "return_scale": 0.2,
+    "return_weight": 0.4,
+    "slope_scale": 0.01,
+    "slope_weight": 0.25,
+    "vol_window": 400
+  },
+  "funding_inputs": {
+    "panel_carried": true,
+    "panel_symbols": 215,
+    "required_by": [
+      "tsmom"
+    ],
+    "symbols_settled": 215
+  },
+  "generated_at": "2026-11-18T09:03:58.656353+00:00",
+  "grid": {
+    "crowding_window": [
+      0,
+      72
+    ]
+  },
+  "grid_size": 2,
+  "holdout": null,
+  "impact_model": {
+    "adv_window": 720,
+    "capital": 0.0,
+    "coefficient": 1.0,
+    "vol_window": 720
+  },
+  "interval": "1h",
+  "kind": "validation",
+  "layers": {
+    "band": "model",
+    "book_guards": {
+      "daily_loss_pause": -0.05,
+      "max_gross": 2.0,
+      "max_weight": 0.15
+    },
+    "exits": {
+      "bars_per_day": 24,
+      "cooldown_bars": 24,
+      "min_unit": 0.005,
+      "regime_er_cut": 0.05,
+      "regime_side": "low",
+      "regime_tp_scale": 0.5,
+      "regime_window": 0,
+      "stale_carry_bars": 2,
+      "stop_loss": 6.0,
+      "stop_loss_price_cap": 0.0,
+      "take_profit": 6.0,
+      "trailing_activate": 0.0,
+      "trailing_stop": 0.0,
+      "unit_mode": "entry",
+      "vol_halflife": 48
+    }
+  },
+  "ledger": {
+    "duplicate_rows": 47,
+    "ledger_rows": 243,
+    "ledger_trials": 196,
+    "pooled_sharpes": 197,
+    "replayed_rows": 0,
+    "whole_library_trials": 21679
+  },
+  "min_tenure": 0,
+  "min_train": 4000,
+  "multiple_testing": {
+    "candidate_sharpe_annual": 1.786404208495805,
+    "degradation_slope": -0.9818012056467977,
+    "dsr": 0.624147515355857,
+    "dsr_p_value": 0.375852484644143,
+    "expected_max_sharpe_annual": 1.6553383244448197,
+    "grid_effective_trials": 2.0,
+    "grid_trials": 2,
+    "ledger_trials": 196,
+    "n_trials": 370,
+    "noise_null": {
+      "dsr_p_value": 0.08826158827044905,
+      "expected_max_sharpe_annual": 1.226527535935806,
+      "sharpe_variance_period": 1.9589536457066413e-05
+    },
+    "pbo": 0.1794,
+    "pbo_combinations": 5000,
+    "prior_trials": 172,
+    "prob_oos_loss": 0.0,
+    "sharpe_variance_period": 3.5681499245587965e-05
+  },
+  "oos_selection": {
+    "alpha": 0.05,
+    "expected_max_annual": 1.2776720941128135,
+    "gate": "max_sharpe_quantile",
+    "n_obs": 46800,
+    "n_trials": 370,
+    "oos_sharpe_annual": 1.7282787760386797,
+    "p_family": 0.01140561475426538,
+    "power": {
+      "alpha": 0.05,
+      "binding": "selection",
+      "detects": [
+        {
+          "power": 0.09369749242084602,
+          "true_sharpe_annual": 1.0
+        },
+        {
+          "power": 0.1963164319396652,
+          "true_sharpe_annual": 1.2
+        },
+        {
+          "power": 0.43658076013297253,
+          "true_sharpe_annual": 1.5
+        },
+        {
+          "power": 0.8411115392577057,
+          "true_sharpe_annual": 2.0
+        }
+      ],
+      "excludes": [
+        "cpcv_fraction_negative",
+        "pbo",
+        "fold_consistency",
+        "cost_stress_x2"
+      ],
+      "gate_annual": 1.568890419165704,
+      "n_trials": 370,
+      "pass_line_annual": 1.0,
+      "se_annual": 0.43152527651625416,
+      "selection_threshold_annual": 1.568890419165704
+    },
+    "threshold_annual": 1.568890419165704,
+    "variance": 2.1257313273108402e-05
+  },
+  "oos_selection_whole_library": {
+    "alpha": 0.05,
+    "expected_max_annual": 1.745889499368345,
+    "gate": "max_sharpe_quantile",
+    "n_obs": 46800,
+    "n_trials": 21679,
+    "oos_sharpe_annual": 1.7282787760386797,
+    "p_family": 0.48937347533699305,
+    "power": {
+      "alpha": 0.05,
+      "binding": "selection",
+      "detects": [
+        {
+          "power": 0.011942705252439567,
+          "true_sharpe_annual": 1.0
+        },
+        {
+          "power": 0.03628742113951988,
+          "true_sharpe_annual": 1.2
+        },
+        {
+          "power": 0.13560359973215896,
+          "true_sharpe_annual": 1.5
+        },
+        {
+          "power": 0.5232825708178186,
+          "true_sharpe_annual": 2.0
+        }
+      ],
+      "excludes": [
+        "cpcv_fraction_negative",
+        "pbo",
+        "fold_consistency",
+        "cost_stress_x2"
+      ],
+      "gate_annual": 1.974801547913529,
+      "n_trials": 21679,
+      "pass_line_annual": 1.0,
+      "se_annual": 0.43152527651625416,
+      "selection_threshold_annual": 1.974801547913529
+    },
+    "threshold_annual": 1.974801547913529,
+    "variance": 2.1257313273108402e-05
+  },
+  "portfolio": {
+    "band_entry_multiple": 2.0,
+    "budget_mode": "inverse_vol",
+    "covariance_halflife": 96,
+    "flat_inside_band": true,
+    "garch_fit_bars": 8760,
+    "garch_refit_bars": 720,
+    "hrp_refit_bars": 720,
+    "max_gross": 2.0,
+    "max_scalar": 3.0,
+    "max_weight": 0.15,
+    "min_asset_vol": 0.1,
+    "no_trade_band": 0.005,
+    "no_trade_rel_band": 0.4,
+    "pool_entry_gate": false,
+    "sleeve_max_gross": 0.0,
+    "vol_halflife": 48,
+    "vol_model": "ewma",
+    "vol_target": 0.5
+  },
+  "preregistration": {
+    "commit": "4f5a175e7107aabcdb2f84ca2dec82f3a68b7921",
+    "committed_at": "2026-11-18T17:02:01+08:00"
+  },
+  "prior_trials_declared": 172,
+  "purge": 1442,
+  "range": {
+    "bars": 50800,
+    "end": "2026-11-17 16:00:00+00:00",
+    "start": "2021-01-31 01:00:00+00:00"
+  },
+  "reasons": [
+    "oos_is_full_sample_tail: no fold had a choice to make (single configuration, or every fold picked the same one), so this OOS is the tail of one full-sample series"
+  ],
+  "slippage_stress": {
+    "slip2": 1.786404208495805,
+    "slip4.43": 1.7417210950615691,
+    "slip5.5": 1.7219273774005515,
+    "slip9.2": 1.6534667308568969
+  },
+  "slippage_stress_gate": {
+    "slip2": {
+      "clears": true,
+      "margin": 0.1593883568729757,
+      "oos_sharpe": 1.7282787760386797,
+      "threshold": 1.568890419165704
+    },
+    "slip4.43": {
+      "clears": true,
+      "margin": 0.11360920081761194,
+      "oos_sharpe": 1.6825939944226405,
+      "threshold": 1.5689847936050285
+    },
+    "slip5.5": {
+      "clears": true,
+      "margin": 0.09332193009284628,
+      "oos_sharpe": 1.6623487124307113,
+      "threshold": 1.569026782337865
+    },
+    "slip9.2": {
+      "clears": true,
+      "margin": 0.02315403996183396,
+      "oos_sharpe": 1.5923275044085146,
+      "threshold": 1.5691734644466806
+    }
+  },
+  "stability": {
+    "parameter_neighborhood": {
+      "base": 1.786404208495805,
+      "neighbours": {
+        "crowding_window": {
+          "down": 1.7175578032291257,
+          "up": 1.7393160980539872
+        },
+        "entry_threshold": {
+          "down": 1.644305081302015,
+          "up": 1.649060479527215
+        },
+        "return_scale": {
+          "down": 1.7197965960554895,
+          "up": 1.767450183658557
+        },
+        "vol_window": {
+          "down": 1.786404208495805,
+          "up": 1.786404208495805
+        }
+      },
+      "not_perturbed": [
+        "horizons"
+      ],
+      "worst_degradation": 0.07954477856578764,
+      "worst_neighbour": 1.644305081302015
+    },
+    "regime_split_basis": {
+      "cut_points": "this sample's own terciles: the state is ex-ante, the cut points are not.  Volatility trends over years, so a tercile is partly a calendar period: read it against time_split_sharpes",
+      "label_on_bar_t_reads": "benchmark bars through t-1: what was known when bar t's position was decided",
+      "mean_annual, vol_annual": "the tercile's bars' mean x bars_per_year and std (ddof 1) x sqrt(bars_per_year): a mix of terciles is priced from these, since Sharpe ratios do not mix (D-049)",
+      "series": "walk_forward oos_returns, the series time_split_sharpes splits",
+      "state": "annualised std, over vol_window_days, of benchmark_returns: equal-weight, zero cost, over the symbols the book could hold at each bar (pit members; every panel symbol if static)",
+      "vol_window_days": 30,
+      "window_sharpe_q10": "q10 of the whole non-overlapping 30-day OOS windows that START in the tercile (walk_forward's oos_windows, each filed by its first bar's label); null below 10 windows"
+    },
+    "regime_split_sharpes": {
+      "high": {
+        "bars": 15600,
+        "mean_annual": 0.2615058339131152,
+        "sharpe": 0.5406993823765395,
+        "vol_annual": 0.4836436704693779,
+        "vol_from": 0.8750130207666966,
+        "vol_to": 2.2312660030465183,
+        "window_sharpe_q10": -1.7571971369795552,
+        "windows": 24
+      },
+      "low": {
+        "bars": 15600,
+        "mean_annual": 1.4113629381675274,
+        "sharpe": 2.903880807430167,
+        "vol_annual": 0.4860264700108453,
+        "vol_from": 0.40311253767019284,
+        "vol_to": 0.6998474208455798,
+        "window_sharpe_q10": -0.3546376491330753,
+        "windows": 25
+      },
+      "mid": {
+        "bars": 15600,
+        "mean_annual": 0.8512096606633692,
+        "sharpe": 1.7346318856498073,
+        "vol_annual": 0.4907148702299446,
+        "vol_from": 0.699858181606273,
+        "vol_to": 0.8750057952772421,
+        "window_sharpe_q10": -2.4190722356902032,
+        "windows": 16
+      }
+    },
+    "time_split_sharpes": [
+      1.4742759757647574,
+      1.8394626347451069,
+      1.6248303126995445,
+      2.0014718684128243
+    ]
+  },
+  "strategy": "tsmom",
+  "symbols": [
+    "1000BONKUSDT",
+    "1000FLOKIUSDT",
+    "1000LUNCUSDT",
+    "1000PEPEUSDT",
+    "1000RATSUSDT",
+    "1000SATSUSDT",
+    "1000SHIBUSDT",
+    "1MBABYDOGEUSDT",
+    "AAVEUSDT",
+    "ACEUSDT",
+    "ADAUSDT",
+    "AGIXUSDT",
+    "AKEUSDT",
+    "ALICEUSDT",
+    "ALLOUSDT",
+    "ALPACAUSDT",
+    "ALTUSDT",
+    "APEUSDT",
+    "API3USDT",
+    "APTUSDT",
+    "ARBUSDT",
+    "ARKUSDT",
+    "ARPAUSDT",
+    "ASTERUSDT",
+    "ATOMUSDT",
+    "AUCTIONUSDT",
+    "AVAXUSDT",
+    "AVNTUSDT",
+    "AXSUSDT",
+    "BABYUSDT",
+    "BANDUSDT",
+    "BANKUSDT",
+    "BBUSDT",
+    "BCHUSDT",
+    "BEATUSDT",
+    "BELUSDT",
+    "BERAUSDT",
+    "BIGTIMEUSDT",
+    "BIOUSDT",
+    "BLESSUSDT",
+    "BLURUSDT",
+    "BLZUSDT",
+    "BNBUSDT",
+    "BNTUSDT",
+    "BNXUSDT",
+    "BOMEUSDT",
+    "BSBUSDT",
+    "BTCUSDT",
+    "CFXUSDT",
+    "CHIPUSDT",
+    "CHZUSDT",
+    "COAIUSDT",
+    "COMPUSDT",
+    "CRVUSDT",
+    "CTSIUSDT",
+    "CYBERUSDT",
+    "CYSUSDT",
+    "DASHUSDT",
+    "DEXEUSDT",
+    "DOGEUSDT",
+    "DOGSUSDT",
+    "DOTUSDT",
+    "DYDXUSDT",
+    "EDUUSDT",
+    "ENAUSDT",
+    "ENJUSDT",
+    "ENSOUSDT",
+    "ENSUSDT",
+    "EOSUSDT",
+    "ETCUSDT",
+    "ETHFIUSDT",
+    "ETHUSDT",
+    "EVAAUSDT",
+    "FARTCOINUSDT",
+    "FETUSDT",
+    "FILUSDT",
+    "FLMUSDT",
+    "FOLKSUSDT",
+    "FTMUSDT",
+    "FTTUSDT",
+    "FUNUSDT",
+    "GALAUSDT",
+    "GALUSDT",
+    "GASUSDT",
+    "GIGGLEUSDT",
+    "GMTUSDT",
+    "GOATUSDT",
+    "GRTUSDT",
+    "HBARUSDT",
+    "HIFIUSDT",
+    "HIGHUSDT",
+    "HNTUSDT",
+    "HUSDT",
+    "HYPERUSDT",
+    "HYPEUSDT",
+    "IDUSDT",
+    "INJUSDT",
+    "IOUSDT",
+    "IPUSDT",
+    "JASMYUSDT",
+    "JCTUSDT",
+    "JUPUSDT",
+    "KAITOUSDT",
+    "KNCUSDT",
+    "LABUSDT",
+    "LAYERUSDT",
+    "LDOUSDT",
+    "LEVERUSDT",
+    "LIGHTUSDT",
+    "LINAUSDT",
+    "LINKUSDT",
+    "LOOMUSDT",
+    "LPTUSDT",
+    "LQTYUSDT",
+    "LRCUSDT",
+    "LSKUSDT",
+    "LTCUSDT",
+    "LUNA2USDT",
+    "LUNAUSDT",
+    "MANAUSDT",
+    "MANTAUSDT",
+    "MASKUSDT",
+    "MATICUSDT",
+    "MEMEUSDT",
+    "MEWUSDT",
+    "MKRUSDT",
+    "MMTUSDT",
+    "MOODENGUSDT",
+    "MOVEUSDT",
+    "MTLUSDT",
+    "MUBARAKUSDT",
+    "MYXUSDT",
+    "NEARUSDT",
+    "NEIROETHUSDT",
+    "NEIROUSDT",
+    "NOTUSDT",
+    "NXPCUSDT",
+    "OCEANUSDT",
+    "OGNUSDT",
+    "OMUSDT",
+    "OPUSDT",
+    "ORDIUSDT",
+    "PAXGUSDT",
+    "PENGUUSDT",
+    "PEOPLEUSDT",
+    "PERPUSDT",
+    "PIPPINUSDT",
+    "PNUTUSDT",
+    "POLYXUSDT",
+    "POPCATUSDT",
+    "POWERUSDT",
+    "PUMPUSDT",
+    "QNTUSDT",
+    "QUSDT",
+    "RAREUSDT",
+    "RAVEUSDT",
+    "REEFUSDT",
+    "REUSDT",
+    "RIVERUSDT",
+    "RNDRUSDT",
+    "RSRUSDT",
+    "RUNEUSDT",
+    "RVNUSDT",
+    "SANDUSDT",
+    "SEIUSDT",
+    "SIRENUSDT",
+    "SKYAIUSDT",
+    "SOLUSDT",
+    "STMXUSDT",
+    "STORJUSDT",
+    "STOUSDT",
+    "STXUSDT",
+    "SUIUSDT",
+    "SUNUSDT",
+    "SUSHIUSDT",
+    "SXPUSDT",
+    "SYNUSDT",
+    "TAOUSDT",
+    "THETAUSDT",
+    "TIAUSDT",
+    "TNSRUSDT",
+    "TOMOUSDT",
+    "TONUSDT",
+    "TRBUSDT",
+    "TRUMPUSDT",
+    "TRXUSDT",
+    "TSTUSDT",
+    "TURBOUSDT",
+    "TUTUSDT",
+    "UMAUSDT",
+    "UNFIUSDT",
+    "UNIUSDT",
+    "USUALUSDT",
+    "UXLINKUSDT",
+    "VELVETUSDT",
+    "VETUSDT",
+    "VINEUSDT",
+    "VIRTUALUSDT",
+    "VOXELUSDT",
+    "WAVESUSDT",
+    "WCTUSDT",
+    "WIFUSDT",
+    "WLDUSDT",
+    "WLFIUSDT",
+    "XAIUSDT",
+    "XLMUSDT",
+    "XPLUSDT",
+    "XRPUSDT",
+    "XTZUSDT",
+    "YFIUSDT",
+    "YGGUSDT",
+    "ZECUSDT",
+    "ZILUSDT",
+    "ZROUSDT",
+    "\u5e01\u5b89\u4eba\u751fUSDT"
+  ],
+  "trial_sharpes": {
+    "conviction_mode=sign|crowding_cut=0.7|crowding_penalty=0.5|crowding_window=0|entry_threshold=0.2|horizon_weights=[0.2, 0.3, 0.5]|horizons=[168, 336, 720]|momentum_mode=fixed|persistence_weight=0.1|return_scale=0.2|return_weight=0.4|slope_scale=0.01|slope_weight=0.25|vol_window=400": 1.6752357541895124,
+    "conviction_mode=sign|crowding_cut=0.7|crowding_penalty=0.5|crowding_window=72|entry_threshold=0.2|horizon_weights=[0.2, 0.3, 0.5]|horizons=[168, 336, 720]|momentum_mode=fixed|persistence_weight=0.1|return_scale=0.2|return_weight=0.4|slope_scale=0.01|slope_weight=0.25|vol_window=400": 1.786404208495805
+  },
+  "universe_mode": "pit",
+  "verdict": "WEAK_PASS",
+  "walk_forward": {
+    "chosen_params": [
+      {
+        "conviction_mode": "sign",
+        "crowding_cut": 0.7,
+        "crowding_penalty": 0.5,
+        "crowding_window": 72,
+        "entry_threshold": 0.2,
+        "horizon_weights": [
+          0.2,
+          0.3,
+          0.5
+        ],
+        "horizons": [
+          168,
+          336,
+          720
+        ],
+        "momentum_mode": "fixed",
+        "persistence_weight": 0.1,
+        "return_scale": 0.2,
+        "return_weight": 0.4,
+        "slope_scale": 0.01,
+        "slope_weight": 0.25,
+        "vol_window": 400
+      },
+      {
+        "conviction_mode": "sign",
+        "crowding_cut": 0.7,
+        "crowding_penalty": 0.5,
+        "crowding_window": 72,
+        "entry_threshold": 0.2,
+        "horizon_weights": [
+          0.2,
+          0.3,
+          0.5
+        ],
+        "horizons": [
+          168,
+          336,
+          720
+        ],
+        "momentum_mode": "fixed",
+        "persistence_weight": 0.1,
+        "return_scale": 0.2,
+        "return_weight": 0.4,
+        "slope_scale": 0.01,
+        "slope_weight": 0.25,
+        "vol_window": 400
+      },
+      {
+        "conviction_mode": "sign",
+        "crowding_cut": 0.7,
+        "crowding_penalty": 0.5,
+        "crowding_window": 72,
+        "entry_threshold": 0.2,
+        "horizon_weights": [
+          0.2,
+          0.3,
+          0.5
+        ],
+        "horizons": [
+          168,
+          336,
+          720
+        ],
+        "momentum_mode": "fixed",
+        "persistence_weight": 0.1,
+        "return_scale": 0.2,
+        "return_weight": 0.4,
+        "slope_scale": 0.01,
+        "slope_weight": 0.25,
+        "vol_window": 400
+      },
+      {
+        "conviction_mode": "sign",
+        "crowding_cut": 0.7,
+        "crowding_penalty": 0.5,
+        "crowding_window": 72,
+        "entry_threshold": 0.2,
+        "horizon_weights": [
+          0.2,
+          0.3,
+          0.5
+        ],
+        "horizons": [
+          168,
+          336,
+          720
+        ],
+        "momentum_mode": "fixed",
+        "persistence_weight": 0.1,
+        "return_scale": 0.2,
+        "return_weight": 0.4,
+        "slope_scale": 0.01,
+        "slope_weight": 0.25,
+        "vol_window": 400
+      },
+      {
+        "conviction_mode": "sign",
+        "crowding_cut": 0.7,
+        "crowding_penalty": 0.5,
+        "crowding_window": 72,
+        "entry_threshold": 0.2,
+        "horizon_weights": [
+          0.2,
+          0.3,
+          0.5
+        ],
+        "horizons": [
+          168,
+          336,
+          720
+        ],
+        "momentum_mode": "fixed",
+        "persistence_weight": 0.1,
+        "return_scale": 0.2,
+        "return_weight": 0.4,
+        "slope_scale": 0.01,
+        "slope_weight": 0.25,
+        "vol_window": 400
+      }
+    ],
+    "fold_consistency": 1.0,
+    "fold_sharpes": [
+      2.0355377705829913,
+      0.5376074842203411,
+      2.4407044187833784,
+      1.058413377360242,
+      2.532021618685856
+    ],
+    "folds": 5,
+    "oos_bars": 46800,
+    "oos_cagr": 1.060540261968416,
+    "oos_calmar": 3.1595594300665453,
+    "oos_is_full_sample_tail": true,
+    "oos_max_drawdown": -0.33566080507182594,
+    "oos_return": 46.58097092364448,
+    "oos_sharpe": 1.7282787760386797,
+    "oos_t_lags": 15,
+    "oos_t_stat": 4.008797679055439,
+    "oos_window_sharpe_q10": -1.760246288674004,
+    "oos_windows": 65,
+    "selection_consistent": true
+  }
+}

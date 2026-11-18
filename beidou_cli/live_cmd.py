@@ -18,11 +18,12 @@ import logging
 import os
 import signal
 import subprocess
+import sys
 import tarfile
 import tempfile
 import time
 from collections.abc import Iterable, Mapping
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -77,6 +78,7 @@ from beidou_live.factor_loadings import archive_funding, archive_history, factor
 from beidou_live.health import STUCK_IN_ERROR_STREAK, cycle_health, schedule_health
 from beidou_live.inputs import required_history
 from beidou_live.lock import APP_SUPPORT, LockBusy, SingleInstanceLock, account_lock_path
+from beidou_live.mainnet_execution import MainnetLimits
 from beidou_live.paper import PaperVenue
 from beidou_live.ports import Venue
 from beidou_live.probe import probes_from_registry
@@ -297,6 +299,7 @@ def refuse_second_instance(busy: LockBusy) -> tuple[int, str]:
     help="required for a non-dry-run, non-paper loop: this sends real orders to the configured account",
 )
 @click.option("--mainnet", is_flag=True, help=MAINNET_OPTION_HELP)
+@click.option("--attended-pilot", is_flag=True, help="run one supervised mainnet cycle with the existing alert channel")
 @click.option("--data-root", default=".beidou/data", show_default=True)
 @click.option(
     "--registry",
@@ -331,6 +334,7 @@ def live_run(
     allow_unvalidated: bool,
     armed: bool,
     mainnet: bool,
+    attended_pilot: bool,
     data_root: str,
     verbose: bool,
 ) -> None:
@@ -358,7 +362,15 @@ def live_run(
     payload = load_profile(profile)
     if mainnet and paper:
         raise click.ClickException("--mainnet and --paper together mean nothing: paper never reaches a venue")
+    gate = account_gate(payload)
+    if attended_pilot:
+        if gate is None or not (armed and mainnet) or paper or dry_run or cycles != 1:
+            raise click.ClickException("--attended-pilot requires an armed mainnet profile and --cycles 1")
+        if not (sys.stdin.isatty() and sys.stdout.isatty() and sys.stderr.isatty()):
+            raise click.ClickException("--attended-pilot requires a foreground terminal")
     release = venue_release(profile, payload, flag=mainnet)
+    if gate is not None and armed and not (dry_run or paper) and (allow_unvalidated or symbols.strip()):
+        raise click.ClickException("mainnet armed runs require validated evidence and the configured universe")
     if registry_override:
         payload["registry"] = registry_override
     model, registry = build_model_from_profile(payload)
@@ -374,7 +386,11 @@ def live_run(
         if not allow_unvalidated and not dry_run and not paper:
             raise click.ClickException(
                 "enabled strategies lack validation evidence, or cite data that has since changed; "
-                "run `beidou research validate` or pass --allow-unvalidated"
+                + (
+                    "reissue the mainnet evidence using the approved data and construction"
+                    if gate is not None
+                    else "run `beidou research validate` or pass --allow-unvalidated"
+                )
             )
     if state_dir:
         payload.setdefault("paths", {})["state_dir"] = state_dir
@@ -382,7 +398,44 @@ def live_run(
         payload, [s for s in symbols.split(",") if s.strip()] or None, data_root, registry=registry
     )
     config = live_config(payload, universe, registry, dry_run=dry_run)
-    store = StateStore(_paper_state_dir(payload, state_dir)) if paper else build_store(payload, dry_run=dry_run)
+    paper_dir = state_dir or (".beidou/paper-mainnet" if gate is not None else "")
+    store = StateStore(_paper_state_dir(payload, paper_dir)) if paper else build_store(payload, dry_run=dry_run)
+    if gate is not None and not dry_run:
+        try:
+            limits = MainnetLimits.from_env(paper_balance=paper_balance if paper else None)
+            if not paper:
+                limits.check_pilot_budget(gate.max_equity_usdt())
+            config = replace(config, mainnet_limits=limits, mainnet_attended=attended_pilot)
+        except (RuntimeError, ValueError) as exc:
+            raise click.ClickException(str(exc)) from exc
+        if paper:
+            if store.directory.resolve() == config.kill_switch_path.parent:
+                raise click.ClickException("mainnet paper needs an isolated state directory")
+            config = replace(config, kill_switch_path=(store.directory / "KILL_SWITCH").resolve(), kill_switch_paths=())
+    alert_config = {} if gate is not None and paper else (payload.get("alerts", {}) or {})
+    alerts = WebhookAlerts(
+        str(alert_config.get("webhook_url", "")),
+        secondary_url="" if attended_pilot else str(alert_config.get("webhook_url_2", "")),
+        dedup_window_seconds=float(alert_config.get("dedup_window_seconds", HOURLY_CALLER_WINDOW_SECONDS)),
+        # One dedup window across every process that can alert (DL-L3): the loop, `report daily` and
+        # `run_check.sh` share the file, so a standing problem announces itself once an hour rather
+        # than once per process per hour.
+        state_path=ALERT_DEDUP_STATE,
+        label=alert_label(payload),
+    )
+    trades = trades_the_account(dry_run=dry_run, paper=paper, state_dir=state_dir, registry_override=registry_override)
+    writes_data = writes_the_data_root(payload, trades=trades)
+    # WP-R1 / M7: only the process trading the account pings, each loop its own check (`deadman` says why)
+    deadman_url = loop_url(MAINNET_URL_ENV if account_gate(payload) is not None else LOOP_URL_ENV) if trades else ""
+    if attended_pilot:
+        if not alerts.urls:
+            raise click.ClickException("--attended-pilot requires the existing primary alert channel")
+        deadman_url = ""
+    elif trades and account_gate(payload) is not None:
+        # M7, operator's card 2026-10-19「作为硬门」: a mainnet loop does not start unwatched
+        problems = mainnet_watch_problems(alerts.urls, deadman_url)
+        if problems:
+            raise click.ClickException("mainnet refuses to start unwatched: " + "; ".join(problems))
     market = build_market_data(payload)
     venue: Venue
     if paper:
@@ -394,60 +447,9 @@ def live_run(
         )
     else:
         venue = build_venue(payload, (config.kill_switch_path, *config.kill_switch_paths), mainnet=release)
-    alert_config = payload.get("alerts", {}) or {}
-    alerts = WebhookAlerts(
-        str(alert_config.get("webhook_url", "")),
-        secondary_url=str(alert_config.get("webhook_url_2", "")),
-        dedup_window_seconds=float(alert_config.get("dedup_window_seconds", HOURLY_CALLER_WINDOW_SECONDS)),
-        # One dedup window across every process that can alert (DL-L3): the loop, `report daily` and
-        # `run_check.sh` share the file, so a standing problem announces itself once an hour rather
-        # than once per process per hour.
-        state_path=ALERT_DEDUP_STATE,
-        label=alert_label(payload),
-    )
-    pool = build_pool(payload, market)
-    trades = trades_the_account(dry_run=dry_run, paper=paper, state_dir=state_dir, registry_override=registry_override)
-    if not trades:
-        pool = None
-    writes_data = writes_the_data_root(payload, trades=trades)
-    # WP-R1 / M7: only the process trading the account pings, each loop its own check (`deadman` says why)
-    deadman_url = loop_url(MAINNET_URL_ENV if account_gate(payload) is not None else LOOP_URL_ENV) if trades else ""
-    if trades and account_gate(payload) is not None:
-        # M7, operator's card 2026-10-19「作为硬门」: a mainnet loop does not start unwatched
-        problems = mainnet_watch_problems(alerts.urls, deadman_url)
-        if problems:
-            raise click.ClickException("mainnet refuses to start unwatched: " + "; ".join(problems))
-    engine = LiveEngine(
-        config,
-        model=model,
-        market=market,
-        venue=venue,
-        clock=SystemClock(),
-        store=store,
-        alerts=alerts,
-        pool=pool,
-        universe_sink=universe_sink(data_root) if pool is not None and writes_data else None,
-        # DL-Q6: the loop records the metrics it could read, which is what makes research and live one
-        # source rather than two (KILL-Q11).
-        metrics_store=MetricsStore(data_root, kind="metrics_snapshot"),
-        # DL-D5 / RISK-G3: the spot stamp measurement `beidou data spot` last wrote to THIS root, with
-        # its verdict re-derived from its own counts.  Read here rather than in the engine because the
-        # engine must not learn where data lives - and read from the data root rather than from the
-        # profile, so the loop is authorised by the same ingest that produced the bars it trades on.
-        # `None` when no measurement was ever taken here, which is the refusal `spot_refusal` prints.
-        spot_verification=read_spot_verification(data_root),
-        # Read always, write only from demo's account process; see `trades_the_account` and `writes_the_data_root`.
-        record_metrics=writes_data,
-        deadman_url=deadman_url,
-    )
-    leverage = config.leverage_mode if config.leverage_mode != "fixed" else str(config.leverage)
-    click.echo(
-        f"universe={engine.universe} interval={config.interval} leverage={leverage} pool_refresh={pool is not None} "
-        f"exits={config.exits.enabled} throttle={config.throttle.enabled} dry_run={dry_run} paper={paper} "
-        f"kill_switch={','.join(str(p) for p in (config.kill_switch_path, *config.kill_switch_paths))} "
-        f"state={store.directory}"
-    )
-
+    pool = None
+    if trades and not attended_pilot:
+        pool = build_pool(payload, market)
     # DL-L6: `launchctl unload` sends SIGTERM and SIGKILLs after ExitTimeOut (30s in the plist).
     # Without this the loop dies wherever it is, which during a cycle means orders sent and not yet
     # recorded.  Installed here rather than in the engine: signal handlers are process-global.
@@ -462,6 +464,36 @@ def live_run(
 
     async def main() -> int:
         try:
+            engine = LiveEngine(
+                config,
+                model=model,
+                market=market,
+                venue=venue,
+                clock=SystemClock(),
+                store=store,
+                alerts=alerts,
+                pool=pool,
+                universe_sink=universe_sink(data_root) if pool is not None and writes_data else None,
+                # DL-Q6: the loop records the metrics it could read, which is what makes research and live one
+                # source rather than two (KILL-Q11).
+                metrics_store=MetricsStore(data_root, kind="metrics_snapshot"),
+                # DL-D5 / RISK-G3: the spot stamp measurement `beidou data spot` last wrote to THIS root, with
+                # its verdict re-derived from its own counts.  Read here rather than in the engine because the
+                # engine must not learn where data lives - and read from the data root rather than from the
+                # profile, so the loop is authorised by the same ingest that produced the bars it trades on.
+                # `None` when no measurement was ever taken here, which is the refusal `spot_refusal` prints.
+                spot_verification=read_spot_verification(data_root),
+                # Read always, write only from demo's account process; see `trades_the_account` and `writes_the_data_root`.
+                record_metrics=writes_data,
+                deadman_url=deadman_url,
+            )
+            leverage = config.leverage_mode if config.leverage_mode != "fixed" else str(config.leverage)
+            click.echo(
+                f"universe={engine.universe} interval={config.interval} leverage={leverage} pool_refresh={pool is not None} "
+                f"exits={config.exits.enabled} throttle={config.throttle.enabled} dry_run={dry_run} paper={paper} "
+                f"kill_switch={','.join(str(p) for p in (config.kill_switch_path, *config.kill_switch_paths))} "
+                f"state={store.directory}"
+            )
             return await engine.run(cycles, immediate=immediate, stop=stop)
         finally:
             close = getattr(venue, "aclose", None)
@@ -469,16 +501,18 @@ def live_run(
                 await close()
             await market.aclose()
 
-    # DL-L1: hold the account's lock for the life of the loop.  Keyed to the API key rather than to
-    # the state directory, because every worktree has a different directory and they all trade the
-    # same account.  dry-run and paper touch nothing, so they do not contend.
+    # Mainnet uses one local writer per host/account, including across key rotation. Demo keeps its key lock.
     lock_holder: SingleInstanceLock | None = None
     if not dry_run and not paper:
         venue_cfg = payload.get("venue", {}) or {}
-        api_key = env_secret(str(venue_cfg.get("api_key_env", "BEIDOU_DEMO_API_KEY")))
+        lock_identity = (
+            gate.host if gate is not None else env_secret(str(venue_cfg.get("api_key_env", "BEIDOU_DEMO_API_KEY")))
+        )
         try:
-            lock_holder = SingleInstanceLock(account_lock_path(api_key)).__enter__()
+            lock_holder = SingleInstanceLock(account_lock_path(lock_identity)).__enter__()
         except LockBusy as busy:
+            if attended_pilot:
+                raise click.ClickException("another mainnet writer is running; no pilot cycle was executed") from None
             code, message = refuse_second_instance(busy)
             click.echo(message)
             asyncio.run(alerts.send(f"北斗：{message}", key="second-instance"))
@@ -487,6 +521,8 @@ def live_run(
     try:
         done = asyncio.run(main())
     except BreakerTripped as tripped:
+        if attended_pilot:
+            raise click.ClickException(f"pilot stopped before completing its cycle: {tripped}") from None
         # DL-L2: the breaker already said this out loud on a channel that accepted it, so exit 0 and
         # let launchd leave the process down (KeepAlive.SuccessfulExit=false).  A non-zero exit here
         # would be relaunched into the same wall every ThrottleInterval seconds, which is L1-03.
@@ -972,6 +1008,19 @@ def live_kill_switch(profile: str, engage: bool) -> None:
         if blind:
             raise click.ClickException(f"{name} 不在环境里：只写了配置路径，账户级开关没有落下——这个停止比看上去弱。")
     else:
+        if account_gate(payload) is not None:
+            state_path = Path(payload.get("paths", {}).get("state_dir", ".beidou/live")) / "state.json"
+            if state_path.exists():
+                try:
+                    current = StateStore(state_path.parent).load()
+                except StateUnreadable as exc:
+                    raise click.ClickException(str(exc)) from exc
+                if current.mainnet_pilot_stop:
+                    raise click.ClickException("stopped mainnet pilot requires review and approval of a new trial")
+                if current.mainnet_order_intent:
+                    raise click.ClickException(
+                        "mainnet order reconciliation must finish before releasing the kill switch"
+                    )
         removed = release_kill_switches(targets)
         for cleared in removed:
             click.echo(f"kill switch released: {cleared}")

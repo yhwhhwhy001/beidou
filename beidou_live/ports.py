@@ -116,6 +116,14 @@ class VenueProbes(Protocol):
         """Every bracket per symbol as ``(notional_cap, initial_leverage)``, for `by_vol`'s cap by size (E-029)."""
         ...
 
+    async def configured_leverage(self) -> Mapping[str, int]:
+        """Read the venue configuration, including symbols without a position."""
+        ...
+
+    async def has_open_algo_orders(self) -> bool:
+        """Read the account's conditional order book separately from ordinary open orders."""
+        ...
+
     def mark(self, closes: Mapping[str, float]) -> None:
         """Paper venue only: move marks onto the newest closed bar."""
         ...
