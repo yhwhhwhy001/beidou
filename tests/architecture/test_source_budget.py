@@ -44,9 +44,9 @@ CEILING = {
     # 抬顶记录：docs/SOURCE_BUDGET_LOG.md#beidou_data
     "beidou_data": 3_769,
     # 抬顶记录：docs/SOURCE_BUDGET_LOG.md#beidou_exchange
-    "beidou_exchange": 880,
+    "beidou_exchange": 924,
     # 抬顶记录：docs/SOURCE_BUDGET_LOG.md#beidou_shared
-    "beidou_shared": 592,
+    "beidou_shared": 641,
     # 抬顶记录：docs/SOURCE_BUDGET_LOG.md#beidou_governance
     "beidou_governance": 5_006,
     # 抬顶记录：docs/SOURCE_BUDGET_LOG.md#beidou_alpha

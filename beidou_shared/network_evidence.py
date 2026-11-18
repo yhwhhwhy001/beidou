@@ -37,6 +37,11 @@ _PATHS = {
     "/fapi/v2/positionRisk",
     "/api/v3/klines",
     "/api/v3/exchangeInfo",
+    "/futures/data/openInterestHist",
+    "/futures/data/topLongShortAccountRatio",
+    "/futures/data/topLongShortPositionRatio",
+    "/futures/data/globalLongShortAccountRatio",
+    "/futures/data/takerlongshortRatio",
 }
 _PHASES = {
     "connect_tcp": "dns_tcp",
@@ -185,8 +190,8 @@ class NetworkAttempt:
     ) -> None:
         try:
             if error is not None:
-                if type(error).__name__ == "CancelledError" and self.row.get("failure_kind"):
-                    self.row["completion_error_class"] = "CancelledError"
+                if self.row.get("failure_kind") and "backoff_requested_seconds" in self.row:
+                    self.row.update(completion_error_class=type(error).__name__, outcome="error")
                 else:
                     self.failure(error)
                 if type(error).__name__ in {"OrderOutcomeUnknown", "CancelledError"}:

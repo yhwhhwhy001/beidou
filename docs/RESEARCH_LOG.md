@@ -21998,3 +21998,54 @@ open_to_close，统一capital=10000用于既有冲击模型。日期范围及费
 回撤比较取幅度绝对值；阻断member-day同时报告共同候选日分母与各臂成员日分母，池换手按每日成员对称差
 计算。有效下注使用共同有效bar、相同权重/相关矩阵口径取中位数，成本统一为每小时平均成本及年化值。
 缺失、NaN、零分母或当前规则无法映射的单元标记REVIEW并报告数量。全部研究筛选阈值保持上述预登记数值。
+
+## 2026-11-18 · T8 固定比较结果与裁定
+
+三臂均按4caa89fd及df4642d9预登记协议执行，历史截止2026-11-17 00:00Z，固定crowding_window=72，
+capital=10000，purge/embargo=1442，5 folds及6 CPCV groups。trial账原22241行完整保留，恰追加3行。
+表中样本外为既有历史样本上的walk-forward复用口径，三臂均保留full-sample-tail及前向证据边界。
+
+| 臂 | 全样本Sharpe | 历史OOS Sharpe | OOS最大回撤幅度 | 共同bar有效下注中位数 | 阻断成员日/共同分母 | 每小时平均成本 |
+|---|---|---|---|---|---|---|
+| A 当前构造 | 1.9100 | 1.8234 | 10.44% | 1.7256 | 15.36% | 0.00000463 |
+| B 池资格过滤 | 1.6166 | 1.5367 | 13.62% | 1.5577 | 4.88% | 0.00000576 |
+| C HRP负对照 | 1.3131 | 1.1156 | 11.38% | 2.1421 | 42.18% | 0.00000355 |
+
+共同风险样本为44262个小时；风险不可测单元分别1066、92、2150个，单列为REVIEW单元后在共同有效bar上
+比较。共同分母为冻结基础PIT表的同日期成员日数；B自身成员日分母下阻断为5.08%。
+
+研究裁定B、C均REJECT。B减少阻断，但历史OOS、回撤和既有validation门失败，池日均对称换手从0.359升至
+2.173。C提高有效下注并减少平均成本，但历史OOS及既有门失败，当前末次快照18个目标中仅1个能清过
+最小入场带。HRP作为已知负对照的既有否定结论仍可从本次完整结果中复核。
+
+4种资本、3臂的当前规则映射与2种价格情景均复用实际rebalancer。当前构造在5000至100000 USDT的
+资本范围均有14个可开仓、4个BAND_BLOCKS_ENTRY；B为15个可开仓；C为1个可开仓、17个BAND_BLOCKS_ENTRY。
+固定权益下价格因子1.0和0.5的零目标退出，在假定完全成交的反事实中残余名义均为0。当前exchangeInfo规则
+的历史可得性、固定权益/完全成交假设和冲击模型系数限制随JSON报告保存。
+
+成本/容量、集中度、换手、退出及筛选逐项结果保存在reports/research/health-completion-comparison.json，
+可由scratchpad/health_completion_comparison.py及冻结输入重算。三份validate原始JSON和markdown位于
+reports/research/health-completion-baseline、health-completion-pool_gate、health-completion-hrp。
+紧凑evidence_construction摘要的旧定义未含budget_mode，本次用完整portfolio及trial construction_digest
+区分三臂；候选裁定所需配置差异与报告sha均逐项保存。当前构造进入既有前向观察流程。
+
+## 2026-11-18 · T2/T7 补全修复实际部署
+
+操作者要求修复未完成项，本轮执行代理在安全窗口载入PR #311的合并提交3bad12e7。目的为部署网络逐尝试
+观测、只读分层探测，以及具有同bar完成凭据的重启元数据识别。部署前两个构造测试19项通过，实际启动
+evidence及dataset blocking为空，账户14仓/0挂单且逐币对账一致。部署前状态和原观察文件已备份。
+
+北京时间04:45:44启动Demo PID16717，restarted_at为20:45:44Z，restarts为79。
+04:46:14启动paper-L3 PID16741，startup于20:47:16Z完成，restarts为23。
+04:46:44启动当前候选Shadow PID16837，restarts为1，launcher按原轮剩余159次尝试继续。两路caffeinate
+分别为16726和16747。16份关键源码、profile、registry与launcher逐字节匹配固定工程提交6b8766de，
+部署源码文件修改时间均早于新PID启动。
+
+paper同步exchangeInfo引导实际记录同request_id的三次尝试。前两次TLS各约20.003秒超时，第三次TLS约
+17.321秒后HTTP200；DNS/TCP在毫秒级，error_class为ConnectTimeout，failed_phase与failure_kind为tls。
+重试前后的实际结果完整保留。稍后的
+同官方host直连/系统代理只读公共time对照各三次均成功，应用层两路径仍受主机TUN可用性影响。
+
+新reader对真实paper记录的10个原始行读取为9个实际周期，单列1条幂等重启元数据，0 ERROR/0 SKIPPED，
+完整性无问题，恢复锚链closed。since继续为2026-11-17T12:00:25Z，元数据原文件SHA未变，七天时长尚未满足。
+全历史失败、正式事务缺口与原始行均保留。部署后下一完整周期及真实巡检按实际发生时间继续记录。

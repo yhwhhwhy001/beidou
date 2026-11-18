@@ -23,8 +23,9 @@ from uuid import uuid4
 import httpx
 
 from beidou_exchange.guard import GuardError, WriteGuard, normalize_host
+from beidou_shared.http_retry import MAX_RETRY_BACKOFF_SECONDS, retry_after_seconds
 from beidou_shared.network_evidence import NetworkAttempt
-from beidou_shared.submission import bounded_read, submission_check
+from beidou_shared.submission import bounded_read, read_deadline, submission_check
 from beidou_shared.types import OrderOutcomeUnknown, VenueError
 
 logger = logging.getLogger(__name__)
@@ -88,6 +89,7 @@ class BinanceRestClient:
         self.used_weight = 0
         self.consecutive_transport_failures = 0
         self._weight_warned = False
+        self._retry_not_before = 0.0
 
     async def aclose(self) -> None:
         await self._client.aclose()
@@ -128,10 +130,12 @@ class BinanceRestClient:
         last_error: Exception | None = None
         request_id = uuid4().hex
         for attempt in range(self._max_retries + 1):
+            if time.monotonic() < self._retry_not_before:
+                raise VenueError("venue Retry-After window is still active", retryable=False)
+            check = submission_check.get()
             if mutating:
                 if self._guard is not None:
                     self._guard.authorize(method, path, params)
-                check = submission_check.get()
                 if check is not None:
                     check()
             payload = self._sign(params) if signed else {k: v for k, v in params.items() if v is not None}
@@ -183,7 +187,11 @@ class BinanceRestClient:
                     break
                 wait = delay + random.uniform(0.0, 0.25)
                 with evidence.backoff(wait, retry_after):
-                    await asyncio.sleep(wait)
+                    if check is not None:
+                        check()
+                    if read_deadline() is None and wait > MAX_RETRY_BACKOFF_SECONDS:
+                        raise VenueError("retry wait exceeds the 20s recovery backoff limit", retryable=True)
+                    await bounded_read(asyncio.sleep(wait))
                 delay = min(delay * 2.0, 20.0)
         if isinstance(last_error, VenueError):
             raise last_error
@@ -207,6 +215,8 @@ class BinanceRestClient:
     def _interpret(self, response: httpx.Response, method: str, path: str, params: Mapping[str, Any]) -> _Outcome:
         mutating = method in {"POST", "PUT", "DELETE"}
         status = response.status_code
+        if mutating and (status >= 500 or status == BACKEND_TIMEOUT_HTTP):
+            raise _ambiguous(f"HTTP {status} for {method} {path}", params)
         try:
             body = response.json()
         except ValueError:
@@ -218,9 +228,16 @@ class BinanceRestClient:
         )
         message = str(body.get("msg", "")) if isinstance(body, dict) else response.text[:200]
         if status in RETRYABLE_HTTP:
-            retry_after = float(response.headers.get("Retry-After", "0") or 0) or 2.0
-            if status >= 500 and mutating:
-                raise _ambiguous(f"HTTP {status} for {method} {path}", params)
+            retry_after = (
+                retry_after_seconds(
+                    response.headers.get("Retry-After"),
+                    date_header=response.headers.get("Date"),
+                    now=self._timestamp_ms() / 1000,
+                )
+                or 2.0
+            )
+            if status in {418, 429} and retry_after > MAX_RETRY_BACKOFF_SECONDS:
+                self._retry_not_before = max(self._retry_not_before, time.monotonic() + retry_after)
             return self._Outcome(
                 error=VenueError(f"HTTP {status}: {message}", code=code or status, retryable=True),
                 retry_after=retry_after,

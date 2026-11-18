@@ -49,7 +49,7 @@ async def execute_order(
     if before_submit is not None:
         before_submit()
     # Once submission starts, its result is reconciled under the venue's finite query policy.
-    with read_budget(None), checked_submission(None):
+    with checked_submission(None), read_budget(None):
         try:
             with checked_submission(before_submit):
                 ack: OrderAck | None = await venue.place_order(request)
@@ -60,39 +60,73 @@ async def execute_order(
         except VenueError as exc:
             return ExecutionReport(order, "REJECTED", None, f"{exc} (code {exc.code})")
         if ack is not None and not ack.is_terminal:
-            latest = await _poll(venue, order, clock, poll_attempts, poll_interval_seconds, until_terminal=True)
+            latest = await _poll(
+                venue, order, clock, poll_attempts, poll_interval_seconds, until_terminal=True, known=ack
+            )
             ack = latest or ack
             if not ack.is_terminal:
-                canceled = await venue.cancel_order(order.symbol, order.client_order_id)
-                final = await venue.query_order(order.symbol, order.client_order_id)
-                ack = final or canceled or ack
+                canceled = final = None
+                recovery_errors = []
+                try:
+                    canceled = await venue.cancel_order(order.symbol, order.client_order_id)
+                except VenueError as exc:
+                    recovery_errors.append(f"cancel: {exc}")
+                try:
+                    final = await venue.query_order(order.symbol, order.client_order_id)
+                except VenueError as exc:
+                    recovery_errors.append(f"final query: {exc}")
+                if canceled is not None and canceled.executed_qty >= ack.executed_qty:
+                    ack = canceled
+                latest = final or canceled
+                if latest is not None and latest.executed_qty < ack.executed_qty:
+                    return ExecutionReport(
+                        order, "UNKNOWN", ack, "recovery acknowledgement decreased known executed quantity"
+                    )
+                ack = latest or ack
+                if not ack.is_terminal:
+                    detail = "; ".join(recovery_errors) or "final query did not confirm a terminal order"
+                    return ExecutionReport(order, "UNKNOWN", ack, detail)
         assert ack is not None
-        ack = await _resolve_fill_price(venue, order, ack)
-        return ExecutionReport(order, _status_of(ack), ack)
+        ack, price_error = await _resolve_fill_price(venue, order, ack)
+        return ExecutionReport(order, _status_of(ack), ack, price_error)
 
 
-async def _resolve_fill_price(venue: Venue, order: PlannedOrder, ack: OrderAck) -> OrderAck:
-    """A MARKET ack can carry ``avgPrice=0`` even after filling; query once for the settled price.
-
-    Attribution and traded-notional accounting are only as good as the fill
-    price, so an ack that reports a fill without a price is re-read rather
-    than silently falling back to the decision-time mark.
-    """
+async def _resolve_fill_price(venue: Venue, order: PlannedOrder, ack: OrderAck) -> tuple[OrderAck, str]:
+    """Query a zero fill price while retaining already confirmed execution facts."""
     if not ack.filled or ack.avg_price > 0:
-        return ack
-    settled = await venue.query_order(order.symbol, order.client_order_id)
-    if settled is not None and settled.avg_price > 0:
-        return settled
-    return ack
+        return ack, ""
+    try:
+        settled = await venue.query_order(order.symbol, order.client_order_id)
+    except VenueError as exc:
+        return ack, f"fill price unresolved: {exc}"
+    if settled is None or settled.avg_price <= 0:
+        return ack, "fill price unresolved after final query"
+    if settled.executed_qty < ack.executed_qty or (ack.is_terminal and settled.status != ack.status):
+        return ack, "fill price query contradicted confirmed execution"
+    return settled, ""
 
 
 async def _poll(
-    venue: Venue, order: PlannedOrder, clock: Clock, attempts: int, interval: float, *, until_terminal: bool = False
+    venue: Venue,
+    order: PlannedOrder,
+    clock: Clock,
+    attempts: int,
+    interval: float,
+    *,
+    until_terminal: bool = False,
+    known: OrderAck | None = None,
 ) -> OrderAck | None:
-    found: OrderAck | None = None
+    found = known
     for _ in range(max(1, attempts)):
         await clock.sleep(interval)
-        found = await venue.query_order(order.symbol, order.client_order_id)
+        try:
+            latest = await venue.query_order(order.symbol, order.client_order_id)
+        except VenueError as exc:
+            if not exc.retryable:
+                break
+            continue
+        if latest is not None and (found is None or latest.executed_qty >= found.executed_qty):
+            found = latest
         if found is not None and (not until_terminal or found.is_terminal):
             return found
     return found

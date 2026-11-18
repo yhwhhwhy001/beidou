@@ -16,8 +16,9 @@ from uuid import uuid4
 import httpx
 import pandas as pd
 
+from beidou_shared.http_retry import MAX_RETRY_BACKOFF_SECONDS, retry_after_seconds
 from beidou_shared.network_evidence import NetworkAttempt
-from beidou_shared.submission import bounded_read
+from beidou_shared.submission import bounded_read, read_deadline
 
 DEFAULT_BASE_URL = "https://fapi.binance.com"
 KLINE_COLUMNS: tuple[str, ...] = (
@@ -130,10 +131,14 @@ class PublicClient:
                     delay = min(delay * 2, 30.0)
                     continue
                 if response.status_code in RETRYABLE_STATUS and attempt < self._max_retries:
-                    retry_after = response.headers.get("Retry-After")
-                    wait = float(retry_after) if retry_after else delay
+                    retry_after = retry_after_seconds(
+                        response.headers.get("Retry-After"), date_header=response.headers.get("Date")
+                    )
+                    if retry_after is not None and retry_after > MAX_RETRY_BACKOFF_SECONDS:
+                        response.raise_for_status()
+                    wait = retry_after if retry_after is not None else delay
                     wait += random.uniform(0, 0.5)
-                    with evidence.backoff(wait, float(retry_after) if retry_after else None):
+                    with evidence.backoff(wait, retry_after):
                         time.sleep(wait)
                     delay = min(delay * 2, 60.0)
                     continue
@@ -271,9 +276,13 @@ class AsyncPublicClient:
                     delay = min(delay * 2, 30.0)
                     continue
                 if response.status_code in RETRYABLE_STATUS and attempt < self._max_retries:
-                    retry_after = response.headers.get("Retry-After")
-                    wait = (float(retry_after) if retry_after else delay) + random.uniform(0, 0.5)
-                    with evidence.backoff(wait, float(retry_after) if retry_after else None):
+                    retry_after = retry_after_seconds(
+                        response.headers.get("Retry-After"), date_header=response.headers.get("Date")
+                    )
+                    if retry_after is not None and retry_after > MAX_RETRY_BACKOFF_SECONDS and read_deadline() is None:
+                        response.raise_for_status()
+                    wait = (retry_after if retry_after is not None else delay) + random.uniform(0, 0.5)
+                    with evidence.backoff(wait, retry_after):
                         await asyncio.sleep(wait)
                     delay = min(delay * 2, 60.0)
                     continue

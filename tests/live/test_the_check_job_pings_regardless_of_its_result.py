@@ -87,7 +87,9 @@ def service() -> Iterator[tuple[str, list[str]]]:
         server.server_close()
 
 
-def _run(tmp_path: Path, *, beidou_exit: int, url: str | None) -> tuple[subprocess.CompletedProcess[str], str]:
+def _run(
+    tmp_path: Path, *, beidou_exit: int, url: str | None, beidou_script: str | None = None
+) -> tuple[subprocess.CompletedProcess[str], str]:
     """The real run_check.sh in a fake repo: every `beidou` call exits `beidou_exit`, curl logs its argv.
 
     HOME is a scratch directory, so the script finds no `~/.zshrc` to eval and no env.sh to source: the
@@ -99,7 +101,7 @@ def _run(tmp_path: Path, *, beidou_exit: int, url: str | None) -> tuple[subproce
         directory.mkdir(parents=True)
     shutil.copy(CHECK, repo / "deploy" / "run_check.sh")
     stubs = {
-        repo / ".venv" / "bin" / "beidou": f'#!/bin/sh\necho "stub beidou $*"\nexit {beidou_exit}\n',
+        repo / ".venv" / "bin" / "beidou": beidou_script or f'#!/bin/sh\necho "stub beidou $*"\nexit {beidou_exit}\n',
         repo / ".venv" / "bin" / "python": f'#!/bin/sh\nexec "{sys.executable}" "$@"\n',
     }
     real_curl = shutil.which("curl")
@@ -168,3 +170,19 @@ def test_a_refused_ping_is_logged_without_its_url_and_changes_nothing(
     assert hits == [f"/unknown/{TOKEN}"]
     assert "dead-man ping failed" in result.stdout
     assert TOKEN not in result.stdout + result.stderr
+
+
+def test_verify_json_stays_readable_with_network_diagnostics(tmp_path: Path) -> None:
+    result, _ = _run(
+        tmp_path,
+        beidou_exit=0,
+        url=None,
+        beidou_script="""#!/bin/sh
+echo "network attempt fixture" >&2
+echo '{"max_contribution_diff": 0.0}'
+""",
+    )
+    assert result.returncode == 0
+    assert "ok   verify (max_contribution_diff 0.0)" in result.stdout
+    assert "network attempt fixture" in result.stderr
+    assert "max_contribution_diff ?" not in result.stdout
