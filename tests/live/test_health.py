@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 
-from beidou_live.health import cycle_health
-from beidou_live.scheduler import BACKOFF_REASON, MISSED_REBALANCE_REASON
+from beidou_live.health import cycle_health, schedule_health
+from beidou_live.scheduler import ALREADY_REBALANCED_REASON, BACKOFF_REASON, MISSED_REBALANCE_REASON
 
 NOW = datetime(2026, 9, 4, 12, 0, tzinfo=UTC)
 
@@ -89,3 +89,17 @@ def test_bars_the_backoff_slept_through_are_not_attempts() -> None:
     health = cycle_health(rows, now=NOW)
     assert (health.attempts, health.failures) == (6, 2)
     assert health.success_rate is not None and round(health.success_rate, 4) == 0.6667
+
+
+def test_idempotent_restart_metadata_cannot_raise_the_attempt_success_rate() -> None:
+    rows = [_row(h) for h in range(1, 22)] + [_row(22, phase="ERROR"), _row(23, phase="ERROR")]
+    metadata = {**_row(1, phase="SKIPPED"), "reason": ALREADY_REBALANCED_REASON}
+    health = cycle_health([*rows, *[metadata] * 17], now=NOW)
+    assert (health.attempts, health.failures, health.success_rate) == (23, 2, 1 - 2 / 23)
+
+
+def test_error_with_restart_reason_still_counts_as_a_scheduled_attempt() -> None:
+    error = {**_row(1, phase="ERROR"), "reason": ALREADY_REBALANCED_REASON}
+    assert cycle_health([error], now=NOW).failures == 1
+    schedule = schedule_health([error], now=NOW, interval_ms=3600000, window_hours=1)
+    assert (schedule["expected"], schedule["recorded"], schedule["missing"]) == (1, 1, 0)
