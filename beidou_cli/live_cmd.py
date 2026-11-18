@@ -18,6 +18,7 @@ import logging
 import os
 import signal
 import subprocess
+import sys
 import tarfile
 import tempfile
 import time
@@ -298,6 +299,7 @@ def refuse_second_instance(busy: LockBusy) -> tuple[int, str]:
     help="required for a non-dry-run, non-paper loop: this sends real orders to the configured account",
 )
 @click.option("--mainnet", is_flag=True, help=MAINNET_OPTION_HELP)
+@click.option("--attended-pilot", is_flag=True, help="run one supervised mainnet cycle with the existing alert channel")
 @click.option("--data-root", default=".beidou/data", show_default=True)
 @click.option(
     "--registry",
@@ -332,6 +334,7 @@ def live_run(
     allow_unvalidated: bool,
     armed: bool,
     mainnet: bool,
+    attended_pilot: bool,
     data_root: str,
     verbose: bool,
 ) -> None:
@@ -359,8 +362,13 @@ def live_run(
     payload = load_profile(profile)
     if mainnet and paper:
         raise click.ClickException("--mainnet and --paper together mean nothing: paper never reaches a venue")
-    release = venue_release(profile, payload, flag=mainnet)
     gate = account_gate(payload)
+    if attended_pilot:
+        if gate is None or not (armed and mainnet) or paper or dry_run or cycles != 1:
+            raise click.ClickException("--attended-pilot requires an armed mainnet profile and --cycles 1")
+        if not (sys.stdin.isatty() and sys.stdout.isatty() and sys.stderr.isatty()):
+            raise click.ClickException("--attended-pilot requires a foreground terminal")
+    release = venue_release(profile, payload, flag=mainnet)
     if gate is not None and armed and not (dry_run or paper) and (allow_unvalidated or symbols.strip()):
         raise click.ClickException("mainnet armed runs require validated evidence and the configured universe")
     if registry_override:
@@ -394,13 +402,40 @@ def live_run(
     store = StateStore(_paper_state_dir(payload, paper_dir)) if paper else build_store(payload, dry_run=dry_run)
     if gate is not None and not dry_run:
         try:
-            config = replace(config, mainnet_limits=MainnetLimits.from_env())
-        except ValueError as exc:
+            limits = MainnetLimits.from_env(paper_balance=paper_balance if paper else None)
+            if not paper:
+                limits.check_pilot_budget(gate.max_equity_usdt())
+            config = replace(config, mainnet_limits=limits, mainnet_attended=attended_pilot)
+        except (RuntimeError, ValueError) as exc:
             raise click.ClickException(str(exc)) from exc
         if paper:
             if store.directory.resolve() == config.kill_switch_path.parent:
                 raise click.ClickException("mainnet paper needs an isolated state directory")
             config = replace(config, kill_switch_path=(store.directory / "KILL_SWITCH").resolve(), kill_switch_paths=())
+    alert_config = {} if gate is not None and paper else (payload.get("alerts", {}) or {})
+    alerts = WebhookAlerts(
+        str(alert_config.get("webhook_url", "")),
+        secondary_url="" if attended_pilot else str(alert_config.get("webhook_url_2", "")),
+        dedup_window_seconds=float(alert_config.get("dedup_window_seconds", HOURLY_CALLER_WINDOW_SECONDS)),
+        # One dedup window across every process that can alert (DL-L3): the loop, `report daily` and
+        # `run_check.sh` share the file, so a standing problem announces itself once an hour rather
+        # than once per process per hour.
+        state_path=ALERT_DEDUP_STATE,
+        label=alert_label(payload),
+    )
+    trades = trades_the_account(dry_run=dry_run, paper=paper, state_dir=state_dir, registry_override=registry_override)
+    writes_data = writes_the_data_root(payload, trades=trades)
+    # WP-R1 / M7: only the process trading the account pings, each loop its own check (`deadman` says why)
+    deadman_url = loop_url(MAINNET_URL_ENV if account_gate(payload) is not None else LOOP_URL_ENV) if trades else ""
+    if attended_pilot:
+        if not alerts.urls:
+            raise click.ClickException("--attended-pilot requires the existing primary alert channel")
+        deadman_url = ""
+    elif trades and account_gate(payload) is not None:
+        # M7, operator's card 2026-10-19「作为硬门」: a mainnet loop does not start unwatched
+        problems = mainnet_watch_problems(alerts.urls, deadman_url)
+        if problems:
+            raise click.ClickException("mainnet refuses to start unwatched: " + "; ".join(problems))
     market = build_market_data(payload)
     venue: Venue
     if paper:
@@ -412,29 +447,9 @@ def live_run(
         )
     else:
         venue = build_venue(payload, (config.kill_switch_path, *config.kill_switch_paths), mainnet=release)
-    alert_config = {} if gate is not None and paper else (payload.get("alerts", {}) or {})
-    alerts = WebhookAlerts(
-        str(alert_config.get("webhook_url", "")),
-        secondary_url=str(alert_config.get("webhook_url_2", "")),
-        dedup_window_seconds=float(alert_config.get("dedup_window_seconds", HOURLY_CALLER_WINDOW_SECONDS)),
-        # One dedup window across every process that can alert (DL-L3): the loop, `report daily` and
-        # `run_check.sh` share the file, so a standing problem announces itself once an hour rather
-        # than once per process per hour.
-        state_path=ALERT_DEDUP_STATE,
-        label=alert_label(payload),
-    )
-    pool = build_pool(payload, market)
-    trades = trades_the_account(dry_run=dry_run, paper=paper, state_dir=state_dir, registry_override=registry_override)
-    if not trades:
-        pool = None
-    writes_data = writes_the_data_root(payload, trades=trades)
-    # WP-R1 / M7: only the process trading the account pings, each loop its own check (`deadman` says why)
-    deadman_url = loop_url(MAINNET_URL_ENV if account_gate(payload) is not None else LOOP_URL_ENV) if trades else ""
-    if trades and account_gate(payload) is not None:
-        # M7, operator's card 2026-10-19「作为硬门」: a mainnet loop does not start unwatched
-        problems = mainnet_watch_problems(alerts.urls, deadman_url)
-        if problems:
-            raise click.ClickException("mainnet refuses to start unwatched: " + "; ".join(problems))
+    pool = None
+    if trades and not attended_pilot:
+        pool = build_pool(payload, market)
     # DL-L6: `launchctl unload` sends SIGTERM and SIGKILLs after ExitTimeOut (30s in the plist).
     # Without this the loop dies wherever it is, which during a cycle means orders sent and not yet
     # recorded.  Installed here rather than in the engine: signal handlers are process-global.
@@ -496,6 +511,8 @@ def live_run(
         try:
             lock_holder = SingleInstanceLock(account_lock_path(lock_identity)).__enter__()
         except LockBusy as busy:
+            if attended_pilot:
+                raise click.ClickException("another mainnet writer is running; no pilot cycle was executed") from None
             code, message = refuse_second_instance(busy)
             click.echo(message)
             asyncio.run(alerts.send(f"北斗：{message}", key="second-instance"))
@@ -504,6 +521,8 @@ def live_run(
     try:
         done = asyncio.run(main())
     except BreakerTripped as tripped:
+        if attended_pilot:
+            raise click.ClickException(f"pilot stopped before completing its cycle: {tripped}") from None
         # DL-L2: the breaker already said this out loud on a channel that accepted it, so exit 0 and
         # let launchd leave the process down (KeepAlive.SuccessfulExit=false).  A non-zero exit here
         # would be relaunched into the same wall every ThrottleInterval seconds, which is L1-03.
@@ -993,10 +1012,12 @@ def live_kill_switch(profile: str, engage: bool) -> None:
             state_path = Path(payload.get("paths", {}).get("state_dir", ".beidou/live")) / "state.json"
             if state_path.exists():
                 try:
-                    pending = StateStore(state_path.parent).load().mainnet_order_intent
+                    current = StateStore(state_path.parent).load()
                 except StateUnreadable as exc:
                     raise click.ClickException(str(exc)) from exc
-                if pending:
+                if current.mainnet_pilot_stop:
+                    raise click.ClickException("stopped mainnet pilot requires review and approval of a new trial")
+                if current.mainnet_order_intent:
                     raise click.ClickException(
                         "mainnet order reconciliation must finish before releasing the kill switch"
                     )

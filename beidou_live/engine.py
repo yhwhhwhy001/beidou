@@ -284,6 +284,7 @@ class LiveConfig:
     # Mainnet only (cutover plan M3); None on demo and testnet, which start exactly as before.
     account_gate: AccountGate | None = None
     mainnet_limits: MainnetLimits | None = None
+    mainnet_attended: bool = False
 
     @property
     def interval_ms(self) -> int:
@@ -527,6 +528,8 @@ class LiveEngine:
             try:
                 logger.info("venue clock offset: %+.1fs", int(await sync()) / 1000.0)
             except Exception as exc:
+                if self.config.mainnet_attended:
+                    raise MainnetExecutionBlocked("attended pilot could not synchronize the venue clock") from exc
                 logger.warning("could not sync the venue clock (%s); the income window falls back to the host", exc)
         self.rules = await self.venue.rules()
         tradable = [symbol for symbol in self.universe if symbol in self.rules and self.rules[symbol].tradable]
@@ -583,6 +586,7 @@ class LiveEngine:
         gate = self.config.account_gate
         first_gated_start = gate is not None and self.state.cycles == 0 and self.state.venue_host is None
         limits = self.config.mainnet_limits
+        pilot_started = self.venue_now_ms() if limits is not None and first_gated_start else None
         snapshot = await startup_reconcile(
             self.venue,
             self.managed_symbols(),
@@ -598,12 +602,32 @@ class LiveEngine:
             refusal = account_gate_refusal(gate, self.state, snapshot, cap=self.equity_cap)
             if refusal is not None:
                 raise RuntimeError(refusal)
-            self.state.venue_host = gate.host
         if limits is not None:
+            if first_gated_start:
+                if self.store.cycles_path.exists() or self.store.trades_path.exists():
+                    raise MainnetExecutionBlocked("mainnet trial state is missing for an existing trading record")
+                if not math.isfinite(snapshot.equity) or amount(snapshot.equity) != limits.principal_usdt:
+                    raise MainnetExecutionBlocked("first mainnet equity does not match the approved trial principal")
+            elif self.state.mainnet_pilot_principal != str(limits.principal_usdt.normalize()):
+                raise MainnetExecutionBlocked("mainnet trial principal does not match the recorded principal")
+            elif self.state.last_income_ms is None:
+                self._latch_mainnet_pilot("MAINNET_PILOT_INCOME_BASELINE_LOST")
             await self._recover_mainnet_order()
             await self._check_mainnet_open_orders(ordinary=snapshot.open_orders)
+        if gate is not None:
+            self.state.venue_host = gate.host
+            if limits is not None and pilot_started is not None:
+                self.state.mainnet_pilot_principal = str(limits.principal_usdt.normalize())
+                self.state.mainnet_pilot_started_ms = pilot_started
+                self.state.last_income_ms = pilot_started
+                self._roll_day(pilot_started, snapshot.equity)
+                self.store.save(self.state)
+        if limits is not None:
+            self._mainnet_pilot_reason(snapshot.equity)
+            if self.config.mainnet_attended:
+                await self._check_attended_pilot_cash_flows()
         self.state.leaving = [symbol for symbol in self.state.leaving if symbol in snapshot.positions]
-        if not self.config.dry_run:
+        if not self.config.dry_run and not self.state.mainnet_pilot_stop:
             if self.config.leverage_mode != "by_vol":
                 # The tier memory belongs to `by_vol`.  Any other mode sends its own values below, so a later
                 # switch back re-tiers from scratch instead of trusting settings it no longer made.
@@ -616,7 +640,7 @@ class LiveEngine:
                         "mainnet startup leverage readback did not match the requested settings"
                     )
             self.state.leverage_reasserted_day = _utc_day(self.clock.now_ms())
-        self._roll_day(self.clock.now_ms(), snapshot.equity)
+        self._roll_day(self.venue_now_ms() if limits is not None else self.clock.now_ms(), snapshot.equity)
         # A3, and it has to be asked HERE: the line below is what makes the watermark non-None again,
         # so by the time `_ingest_income` reads it the evidence of the loss is already gone.
         await self._note_lost_income_watermark()
@@ -626,7 +650,8 @@ class LiveEngine:
         self.store.save(self.state)
         self.store.heartbeat(
             {
-                "phase": "STARTED",
+                "phase": "ERROR" if self.state.mainnet_pilot_stop else "STARTED",
+                **({"error": self.state.mainnet_pilot_stop} if self.state.mainnet_pilot_stop else {}),
                 "equity": snapshot.equity,
                 "universe": self.universe,
                 "leaving": list(self.state.leaving),
@@ -880,6 +905,7 @@ class LiveEngine:
                     "timing": partial.get("timing", {}),
                     "network": partial.get("network", []),
                     **({"skipped": partial.get("skipped", [])} if self.config.mainnet_limits is not None else {}),
+                    **({"pilot_readback": partial["pilot_readback"]} if "pilot_readback" in partial else {}),
                 }
             )
             logger.exception("cycle %s failed", bar_open_ms)
@@ -954,11 +980,15 @@ class LiveEngine:
             clock = await self._clock_skew()
             timing["phase"] = "snapshot"
             snapshot = await take_snapshot(self.venue, managed)
+        if config.mainnet_limits is not None:
+            self._mainnet_pilot_reason(snapshot.equity)
         self._cycle_record["timing"]["inputs_ready_ms"] = self.clock.now_ms()
         self._check_cycle_time(bar_open_ms)
         timing["phase"] = "income"
-        day_ms = self.clock.now_ms() if config.mainnet_limits is not None else bar_open_ms
+        day_ms = self.venue_now_ms() if config.mainnet_limits is not None else bar_open_ms
         self._roll_day(day_ms, snapshot.equity)
+        if config.mainnet_limits is not None:
+            self._mainnet_pilot_reason(snapshot.equity)
         self.state.leaving = [symbol for symbol in self.state.leaving if symbol in snapshot.positions]
         flows = (
             {"total": 0.0, "rows": 0, "by_type": {}, "rebaselined": False}
@@ -1173,6 +1203,9 @@ class LiveEngine:
             else:
                 self.alerts.clear("equity-cap")
         if decision.skip_cycle:
+            self._check_mainnet_pilot_completion()
+            if config.mainnet_attended:
+                raise MainnetExecutionBlocked("attended pilot skipped the scheduled rebalance")
             self._finish_cycle(
                 record, targets.contributions, getattr(targets, "book_weights", None), latest_closes(usable)
             )
@@ -1214,6 +1247,9 @@ class LiveEngine:
             skipped.extend(margin.get("dropped", []))
         record["skipped"] = skipped
         reports = await self._execute_orders(orders, record, bar_open_ms=bar_open_ms, decision_closes=decision_closes)
+        if config.mainnet_attended:
+            await self._readback_attended_pilot(record)
+        self._check_mainnet_pilot_completion()
         record["quarantined"] = await self._quarantine(reports)
         record["summary"] = _summarize(reports, orders if config.dry_run else [])
         if self.deadman_url:
@@ -1317,6 +1353,78 @@ class LiveEngine:
         if not all(path.exists() for path in paths):
             engage_kill_switches(paths, f"mainnet order requires reconciliation: {intent.client_order_id}\n")
 
+    def _latch_mainnet_pilot(self, reason: str) -> None:
+        if not self.state.mainnet_pilot_stop:
+            self.state.mainnet_pilot_stop = reason
+            self.store.save(self.state)
+            logger.error("mainnet pilot stopped: %s", reason)
+        paths = (self.config.kill_switch_path, *self.config.kill_switch_paths)
+        if not all(path.exists() for path in paths):
+            engage_kill_switches(paths, f"{self.state.mainnet_pilot_stop}\n")
+
+    def _mainnet_pilot_reason(self, equity: float) -> str | None:
+        limits = self.config.mainnet_limits
+        assert limits is not None
+        reason = self.state.mainnet_pilot_stop
+        if reason is None and limits.total_loss_reached(equity):
+            reason = "MAINNET_PILOT_TOTAL_LOSS"
+        day = _utc_day(self.venue_now_ms())
+        if reason is None and self.config.mainnet_attended:
+            started = self.state.mainnet_pilot_started_ms
+            if started is None or _utc_day(started) != day:
+                reason = "MAINNET_PILOT_WINDOW_ENDED"
+        if reason is not None:
+            self._latch_mainnet_pilot(reason)
+            return reason
+        if self.state.day == day:
+            start = self.state.day_start_equity
+            if (
+                self.state.mainnet_pilot_day_stop != day
+                and start
+                and math.isfinite(start)
+                and limits.daily_loss_reached(equity, start)
+            ):
+                self.state.mainnet_pilot_day_stop = day
+                self.store.save(self.state)
+            if self.state.mainnet_pilot_day_stop == day:
+                return "MAINNET_DAILY_LOSS_LIMIT"
+        return None
+
+    def _check_mainnet_pilot_completion(self) -> None:
+        if self.state.mainnet_pilot_stop:
+            raise MainnetExecutionBlocked(f"mainnet pilot stopped: {self.state.mainnet_pilot_stop}")
+        if self.state.mainnet_pilot_day_stop == _utc_day(self.venue_now_ms()):
+            raise MainnetExecutionBlocked("mainnet pilot daily loss stop is active")
+
+    async def _check_attended_pilot_cash_flows(self) -> None:
+        if self.state.mainnet_pilot_stop:
+            return
+        started, now = self.state.mainnet_pilot_started_ms, self.venue_now_ms()
+        if started is None or now < started or _utc_day(now) != _utc_day(started):
+            self._latch_mainnet_pilot("MAINNET_PILOT_WINDOW_ENDED")
+            return
+        rows = await self.venue.income(started, now)
+        if external_flows(rows)["rows"]:
+            self._latch_mainnet_pilot("MAINNET_PILOT_EXTERNAL_CASH_FLOW")
+
+    async def _readback_attended_pilot(self, record: dict[str, Any]) -> None:
+        try:
+            await self._check_attended_pilot_cash_flows()
+            snapshot = await take_snapshot(self.venue, self.managed_symbols())
+            await self._check_mainnet_open_orders()
+        except Exception:
+            self._latch_mainnet_pilot("MAINNET_PILOT_FINAL_READBACK_FAILED")
+            raise
+        limits = self.config.mainnet_limits
+        assert limits is not None and self.equity_cap is not None
+        self._mainnet_pilot_reason(snapshot.equity)
+        _, exposure_problem = limits.checked_exposure(snapshot)
+        if snapshot.equity > self.equity_cap or exposure_problem or snapshot.foreign_positions:
+            self._latch_mainnet_pilot("MAINNET_PILOT_FINAL_EXPOSURE")
+        record["pilot_readback"] = {"positions": len(snapshot.positions), "ordinary_orders": 0, "conditional_orders": 0}
+        if snapshot.positions:
+            logger.warning("attended pilot requires operator handoff of %d open positions", len(snapshot.positions))
+
     async def _intent_agrees(self, intent: MainnetOrderIntent, ack: OrderAck | None) -> bool:
         if ack is None or not ack.is_terminal:
             return False
@@ -1353,6 +1461,10 @@ class LiveEngine:
         if not await self._intent_agrees(intent, ack):
             raise MainnetExecutionBlocked(f"mainnet order {intent.client_order_id} is still unresolved")
         assert ack is not None
+        limits = self.config.mainnet_limits
+        assert limits is not None
+        if not intent.reduce_only and limits.fill_exceeds_order_budget(ack):
+            self._latch_mainnet_pilot("MAINNET_PILOT_ORDER_FILL_LIMIT")
         if not self._mainnet_order_logged(ack):
             self.store.append_trade(
                 {
@@ -1393,9 +1505,12 @@ class LiveEngine:
         reports: list[ExecutionReport] = []
         blocked: set[str] = set()
         for order in orders:
+            if self.config.mainnet_attended and not order.reduce_only:
+                await self._check_attended_pilot_cash_flows()
             snapshot = await take_snapshot(self.venue, self.managed_symbols())
+            pilot_stop = self._mainnet_pilot_reason(snapshot.equity)
             if not order.reduce_only:
-                reason = limits.refusal(
+                reason = pilot_stop or limits.refusal(
                     order, snapshot, equity_cap=equity_cap, day_start_equity=self.state.day_start_equity
                 )
                 if not self._mainnet_leverage_agrees(order.symbol, leverage):
@@ -1447,6 +1562,10 @@ class LiveEngine:
                     self._record_fill(uncertain, record, bar_open_ms=bar_open_ms, decision_closes=decision_closes)
                     raise MainnetExecutionBlocked(f"mainnet order {intent.client_order_id} is unresolved")
                 self._record_fill(report, record, bar_open_ms=bar_open_ms, decision_closes=decision_closes)
+                if not order.reduce_only and report.ack is not None and limits.fill_exceeds_order_budget(report.ack):
+                    reason = "MAINNET_PILOT_ORDER_FILL_LIMIT"
+                    self._latch_mainnet_pilot(reason)
+                    blocked.add(reason)
                 self._clear_mainnet_intent()
                 reports.append(report)
             except Exception:
@@ -1829,6 +1948,8 @@ class LiveEngine:
         """
         sent: dict[str, int] = {}
         refused: dict[str, str] = {}
+        if self.state.mainnet_pilot_stop:
+            return sent, refused
         limits = self.config.mainnet_limits
         for symbol, leverage in wanted.items():
             if limits is not None:
@@ -2127,11 +2248,15 @@ class LiveEngine:
             # window is venue-basis: the venue's clock can move too, and a venue that cannot be reached
             # falls this back to the host's.  The funding window is skipped with it, both watermarks kept.
             skew = since - now
+            if self.config.mainnet_limits is not None:
+                self._latch_mainnet_pilot("MAINNET_PILOT_INCOME_CLOCK_MISMATCH")
             logger.warning("income watermark is %d ms ahead of the clock; skipping ingestion this cycle", skew)
             return {"total": 0.0, "rows": 0, "by_type": {}, "rebaselined": False, "clock_skew_ms": skew}
         rows = await self.venue.income(since, now)
-        late, current, window = await self._settled_funding(since, now)
         flows = external_flows(rows)
+        if self.config.mainnet_limits is not None and flows["rows"]:
+            self._latch_mainnet_pilot("MAINNET_PILOT_EXTERNAL_CASH_FLOW")
+        late, current, window = await self._settled_funding(since, now)
         flows["rebaselined"] = False
         if window is not None:
             flows["funding_window"] = window

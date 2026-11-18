@@ -90,6 +90,10 @@ class LiveState:
     venue_host: str | None = None
     # Mainnet has one outstanding submission at a time. The intent is saved before a request can leave.
     mainnet_order_intent: dict[str, Any] = field(default_factory=dict)
+    mainnet_pilot_principal: str | None = None
+    mainnet_pilot_started_ms: int | None = None
+    mainnet_pilot_stop: str | None = None
+    mainnet_pilot_day_stop: str | None = None
     restarted_at: str | None = None
     cycles: int = 0
     started_at: str = field(default_factory=utc_now_iso)

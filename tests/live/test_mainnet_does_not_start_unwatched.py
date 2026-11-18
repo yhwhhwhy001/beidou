@@ -8,11 +8,16 @@ check：两个循环 ping 同一个 check，任何一个活着它就是绿的。
 from __future__ import annotations
 
 import inspect
+from types import SimpleNamespace
 
 import pytest
+from click.testing import CliRunner
 
+from beidou_cli import live_cmd
 from beidou_cli.live_cmd import live_run
+from beidou_data.manifest import ManifestCheck
 from beidou_live.deadman import LOOP_URL_ENV, MAINNET_URL_ENV, loop_url, mainnet_watch_problems
+from beidou_live.state import StateStore
 
 WATCHED = ("https://hooks.example/one", "https://hooks.example/two")
 
@@ -51,3 +56,66 @@ def test_live_run_asks_before_a_mainnet_start() -> None:
     source = inspect.getsource(live_run.callback)
     assert "mainnet_watch_problems(alerts.urls, deadman_url)" in source
     assert "loop_url(MAINNET_URL_ENV if account_gate(payload) is not None else LOOP_URL_ENV)" in source
+
+
+MAINNET_ARGS = ["--profile", "config/live.mainnet.yaml", "--armed", "--mainnet"]
+
+
+@pytest.mark.parametrize("extra", [[], ["--cycles", "2"], ["--cycles", "0"]])
+def test_attended_mode_requires_exactly_one_cycle(extra: list[str]) -> None:
+    result = CliRunner().invoke(live_run, [*MAINNET_ARGS, "--attended-pilot", *extra])
+    assert result.exit_code == 1
+    assert "requires an armed mainnet profile and --cycles 1" in result.output
+
+
+def test_attended_mode_cannot_start_without_a_terminal() -> None:
+    result = CliRunner().invoke(live_run, [*MAINNET_ARGS, "--attended-pilot", "--cycles", "1"])
+    assert result.exit_code == 1
+    assert "requires a foreground terminal" in result.output
+
+
+@pytest.mark.parametrize(
+    ("attended", "primary", "message"),
+    [
+        (True, "", "requires the existing primary alert channel"),
+        (False, WATCHED[0], "refuses to start unwatched"),
+        (True, WATCHED[0], None),
+    ],
+)
+def test_one_alert_is_admitted_only_in_the_foreground_trial(
+    attended: bool, primary: str, message: str | None, tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tty = SimpleNamespace(isatty=lambda: True)
+    monkeypatch.setattr(live_cmd, "sys", SimpleNamespace(stdin=tty, stdout=tty, stderr=tty))
+    monkeypatch.setattr(live_cmd, "venue_release", lambda *args, **kwargs: None)
+    monkeypatch.setattr(live_cmd, "registry_evidence_problems", lambda *args: [])
+    monkeypatch.setattr(live_cmd, "registry_dataset_problems", lambda *args: ManifestCheck([], []))
+    monkeypatch.setattr(live_cmd, "resolve_universe", lambda *args, **kwargs: ["BTCUSDT"])
+    monkeypatch.setattr(live_cmd, "build_store", lambda *args, **kwargs: StateStore(tmp_path))
+
+    class ReachedMarket(Exception):
+        pass
+
+    def market(*args):
+        raise ReachedMarket
+
+    monkeypatch.setattr(live_cmd, "build_market_data", market)
+    for name, value in {
+        "BEIDOU_ALERTS_WEBHOOK_URL": primary,
+        "BEIDOU_ALERTS_WEBHOOK_URL_2": "",
+        MAINNET_URL_ENV: "",
+        "BEIDOU_MAINNET_PILOT_PRINCIPAL_USDT": "1000",
+        "BEIDOU_MAINNET_MAX_EQUITY_USDT": "20000",
+        "BEIDOU_MAINNET_MAX_ORDER_USDT": "200",
+        "BEIDOU_MAINNET_MAX_SYMBOL_USDT": "5000",
+        "BEIDOU_MAINNET_MAX_GROSS_USDT": "20000",
+        "BEIDOU_MAINNET_MAX_DAILY_LOSS_USDT": "300",
+        "BEIDOU_MAINNET_MAX_LEVERAGE": "5",
+    }.items():
+        monkeypatch.setenv(name, value)
+    flags = ["--attended-pilot", "--cycles", "1"] if attended else []
+    result = CliRunner().invoke(live_run, [*MAINNET_ARGS, *flags])
+    if message is None:
+        assert isinstance(result.exception, ReachedMarket), result.output
+    else:
+        assert result.exit_code == 1 and message in result.output
