@@ -139,6 +139,12 @@ class PaperVenue:
         self.leverage[symbol] = leverage
         return leverage
 
+    async def configured_leverage(self) -> dict[str, int]:
+        return dict(self.leverage)
+
+    async def has_open_algo_orders(self) -> bool:
+        return False
+
     async def place_order(self, request: OrderRequest) -> OrderAck:
         if request.client_order_id in self.orders:
             raise VenueError("Duplicate clientOrderId", code=-4116)

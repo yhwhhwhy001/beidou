@@ -42,7 +42,7 @@ async def execute_order(
 ) -> ExecutionReport:
     existing = await venue.query_order(order.symbol, order.client_order_id)
     if existing is not None:
-        return ExecutionReport(order, _status_of(existing), existing, "already submitted for this bar")
+        return ExecutionReport(order, execution_status(existing), existing, "already submitted for this bar")
     request = OrderRequest(
         order.symbol, order.side, order.quantity, order.client_order_id, reduce_only=order.reduce_only
     )
@@ -88,7 +88,7 @@ async def execute_order(
                     return ExecutionReport(order, "UNKNOWN", ack, detail)
         assert ack is not None
         ack, price_error = await _resolve_fill_price(venue, order, ack)
-        return ExecutionReport(order, _status_of(ack), ack, price_error)
+        return ExecutionReport(order, execution_status(ack), ack, price_error)
 
 
 async def _resolve_fill_price(venue: Venue, order: PlannedOrder, ack: OrderAck) -> tuple[OrderAck, str]:
@@ -132,7 +132,7 @@ async def _poll(
     return found
 
 
-def _status_of(ack: OrderAck) -> str:
+def execution_status(ack: OrderAck) -> str:
     if ack.status == "FILLED":
         return "FILLED"
     if ack.status in {"CANCELED", "EXPIRED", "EXPIRED_IN_MATCH"}:

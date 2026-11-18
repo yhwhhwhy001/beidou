@@ -88,6 +88,8 @@ class LiveState:
     # The venue host this state was written against.  Set only by a mainnet loop (`AccountGate`), which
     # refuses a state directory that is not its own; None everywhere else, including every older file.
     venue_host: str | None = None
+    # Mainnet has one outstanding submission at a time. The intent is saved before a request can leave.
+    mainnet_order_intent: dict[str, Any] = field(default_factory=dict)
     restarted_at: str | None = None
     cycles: int = 0
     started_at: str = field(default_factory=utc_now_iso)

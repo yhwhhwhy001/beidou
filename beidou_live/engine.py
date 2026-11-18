@@ -16,8 +16,9 @@ import logging
 import math
 import os
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -37,12 +38,13 @@ from beidou_live.account_shape import margin_mode_problems
 from beidou_live.alerts import WebhookAlerts
 from beidou_live.attribution import attribute, external_flows, summarize_income
 from beidou_live.construction import CONSTRUCTION_PAYLOAD_VERSION
-from beidou_live.execution import ExecutionReport, execute_order
+from beidou_live.execution import ExecutionReport, execute_order, execution_status
 from beidou_live.exits import ExitOverlay
 from beidou_live.guards import GuardDecision, GuardParams, describe_guard_reason, evaluate_guards
 from beidou_live.inputs import latest_closes, model_inputs, required_history
 from beidou_live.leverage import VOL_TIERS, by_vol_problems, derive_leverage, plan_leverage, scale_orders_to_margin
 from beidou_live.liquidation import min_liquidation_distance
+from beidou_live.mainnet_execution import MainnetExecutionBlocked, MainnetLimits, MainnetOrderIntent, amount
 from beidou_live.ports import Clock, MarketData, SignalModel, UniverseProvider, UniverseUpdate, Venue
 from beidou_live.probe import ProbeParams, probe_status
 from beidou_live.rebalancer import PlannedOrder, RebalanceParams, flatten_orders, plan_rebalance
@@ -64,6 +66,7 @@ from beidou_live.scheduler import (
 from beidou_live.state import LiveState, StateStore, utc_now_iso
 from beidou_shared.network_evidence import capture_network, network_readings
 from beidou_shared.submission import checked_submission, read_budget
+from beidou_shared.types import OrderAck, VenueError
 
 logger = logging.getLogger(__name__)
 
@@ -280,6 +283,7 @@ class LiveConfig:
     min_liq_distance: float = 10.0
     # Mainnet only (cutover plan M3); None on demo and testnet, which start exactly as before.
     account_gate: AccountGate | None = None
+    mainnet_limits: MainnetLimits | None = None
 
     @property
     def interval_ms(self) -> int:
@@ -308,6 +312,8 @@ class LiveEngine:
         state: LiveState | None = None,
     ) -> None:
         self.config = config
+        if config.mainnet_limits is not None and (config.account_gate is None or order_concurrency != 1):
+            raise ValueError("mainnet pilot limits require an account gate and serial order execution")
         self.model = model
         self.market = market
         self.venue = venue
@@ -576,11 +582,12 @@ class LiveEngine:
                 raise RuntimeError(refusal)
         gate = self.config.account_gate
         first_gated_start = gate is not None and self.state.cycles == 0 and self.state.venue_host is None
+        limits = self.config.mainnet_limits
         snapshot = await startup_reconcile(
             self.venue,
             self.managed_symbols(),
             # a first mainnet start refuses an account with open orders instead of tidying it (AccountGate 2)
-            cancel_stale_orders=not self.config.dry_run and not first_gated_start,
+            cancel_stale_orders=not self.config.dry_run and not first_gated_start and limits is None,
         )
         if not snapshot.account.can_trade:
             raise RuntimeError("venue reports canTrade=false for this account")
@@ -592,6 +599,9 @@ class LiveEngine:
             if refusal is not None:
                 raise RuntimeError(refusal)
             self.state.venue_host = gate.host
+        if limits is not None:
+            await self._recover_mainnet_order()
+            await self._check_mainnet_open_orders(ordinary=snapshot.open_orders)
         self.state.leaving = [symbol for symbol in self.state.leaving if symbol in snapshot.positions]
         if not self.config.dry_run:
             if self.config.leverage_mode != "by_vol":
@@ -599,6 +609,12 @@ class LiveEngine:
                 # switch back re-tiers from scratch instead of trusting settings it no longer made.
                 self.state.leverage_tiered, self.state.leverage_streaks = [], {}
             await self._ensure_leverage(self.managed_symbols(), reassert=True)
+            if limits is not None:
+                readback = await self._mainnet_leverage()
+                if any(not self._mainnet_leverage_agrees(symbol, readback) for symbol in self.managed_symbols()):
+                    raise MainnetExecutionBlocked(
+                        "mainnet startup leverage readback did not match the requested settings"
+                    )
             self.state.leverage_reasserted_day = _utc_day(self.clock.now_ms())
         self._roll_day(self.clock.now_ms(), snapshot.equity)
         # A3, and it has to be asked HERE: the line below is what makes the watermark non-None again,
@@ -863,6 +879,7 @@ class LiveEngine:
                     **decided,
                     "timing": partial.get("timing", {}),
                     "network": partial.get("network", []),
+                    **({"skipped": partial.get("skipped", [])} if self.config.mainnet_limits is not None else {}),
                 }
             )
             logger.exception("cycle %s failed", bar_open_ms)
@@ -912,6 +929,8 @@ class LiveEngine:
             **soak.no_decisions(),
         }
         self._check_cycle_time(bar_open_ms)
+        if config.mainnet_limits is not None:
+            await self._recover_mainnet_order()
         universe_update = await self._maybe_refresh_universe(bar_open_ms)
         self._cycle_record["universe_update"] = universe_update
         managed = self.managed_symbols()
@@ -938,7 +957,8 @@ class LiveEngine:
         self._cycle_record["timing"]["inputs_ready_ms"] = self.clock.now_ms()
         self._check_cycle_time(bar_open_ms)
         timing["phase"] = "income"
-        self._roll_day(bar_open_ms, snapshot.equity)
+        day_ms = self.clock.now_ms() if config.mainnet_limits is not None else bar_open_ms
+        self._roll_day(day_ms, snapshot.equity)
         self.state.leaving = [symbol for symbol in self.state.leaving if symbol in snapshot.positions]
         flows = (
             {"total": 0.0, "rows": 0, "by_type": {}, "rebaselined": False}
@@ -1217,18 +1237,20 @@ class LiveEngine:
                 f"cycle deadline exceeded: bar {bar_open_ms}, age {age}s, window {self.rebalance_window}s"
             )
 
-    async def _place(self, order: PlannedOrder) -> ExecutionReport:
+    async def _place(self, order: PlannedOrder, *, before_submit: Callable[[], None] | None = None) -> ExecutionReport:
+        def check_and_record() -> None:
+            if self.rebalance_window is not None:
+                self._check_cycle_time(int((self._cycle_record or {})["bar_open_ms"]))
+            if before_submit is not None:
+                before_submit()
+
         return await execute_order(
             self.venue,
             order,
             self.clock,
             poll_attempts=self.config.poll_attempts,
             poll_interval_seconds=self.config.poll_interval_seconds,
-            before_submit=(
-                (lambda: self._check_cycle_time(int((self._cycle_record or {})["bar_open_ms"])))
-                if self.rebalance_window is not None
-                else None
-            ),
+            before_submit=check_and_record if before_submit is not None or self.rebalance_window is not None else None,
         )
 
     def _record_fill(
@@ -1270,6 +1292,171 @@ class LiveEngine:
         self._remember_order(report)
         record["orders"].append(report.to_dict())
 
+    async def _check_mainnet_open_orders(self, *, ordinary: Sequence[OrderAck] | None = None) -> None:
+        has_algo = getattr(self.venue, "has_open_algo_orders", None)
+        if not callable(has_algo):
+            raise MainnetExecutionBlocked("mainnet conditional order book cannot be read")
+        ordinary = await self.venue.open_orders() if ordinary is None else ordinary
+        if ordinary or await has_algo():
+            raise MainnetExecutionBlocked("mainnet account has outstanding ordinary or conditional orders")
+
+    async def _mainnet_leverage(self) -> Mapping[str, int]:
+        readback: Callable[[], Awaitable[Mapping[str, int]]] | None = getattr(self.venue, "configured_leverage", None)
+        if not callable(readback):
+            raise MainnetExecutionBlocked("mainnet configured leverage cannot be read")
+        return await readback()
+
+    def _mainnet_leverage_agrees(self, symbol: str, readback: Mapping[str, int]) -> bool:
+        limits = self.config.mainnet_limits
+        assert limits is not None
+        actual = readback.get(symbol, 0)
+        return 0 < actual <= limits.leverage and actual == self.state.leverage_set.get(symbol)
+
+    def _latch_mainnet_stop(self, intent: MainnetOrderIntent) -> None:
+        paths = (self.config.kill_switch_path, *self.config.kill_switch_paths)
+        if not all(path.exists() for path in paths):
+            engage_kill_switches(paths, f"mainnet order requires reconciliation: {intent.client_order_id}\n")
+
+    async def _intent_agrees(self, intent: MainnetOrderIntent, ack: OrderAck | None) -> bool:
+        if ack is None or not ack.is_terminal:
+            return False
+        positions = await self.venue.positions()
+        position = positions.get(intent.symbol)
+        return intent.agrees_with(ack, position.qty if position else 0.0)
+
+    def _mainnet_order_logged(self, ack: OrderAck) -> bool:
+        return any(
+            row.get("client_order_id") == ack.client_order_id
+            and row.get("order_id") == ack.order_id
+            and row.get("venue_status") == ack.status
+            and row.get("executed_qty") == str(ack.executed_qty)
+            and row.get("avg_price") == ack.avg_price
+            and row.get("status") != "UNKNOWN"
+            for row in reversed(self.store.read_jsonl(self.store.trades_path))
+        )
+
+    def _clear_mainnet_intent(self) -> None:
+        pending = self.state.mainnet_order_intent
+        self.state.mainnet_order_intent = {}
+        try:
+            self.store.save(self.state)
+        except Exception:
+            self.state.mainnet_order_intent = pending
+            raise
+
+    async def _recover_mainnet_order(self) -> None:
+        if not self.state.mainnet_order_intent:
+            return
+        intent = MainnetOrderIntent(**self.state.mainnet_order_intent)
+        self._latch_mainnet_stop(intent)
+        ack = await self.venue.query_order(intent.symbol, intent.client_order_id)
+        if not await self._intent_agrees(intent, ack):
+            raise MainnetExecutionBlocked(f"mainnet order {intent.client_order_id} is still unresolved")
+        assert ack is not None
+        if not self._mainnet_order_logged(ack):
+            self.store.append_trade(
+                {
+                    **asdict(intent),
+                    "order_id": ack.order_id,
+                    "venue_status": ack.status,
+                    "executed_qty": str(ack.executed_qty),
+                    "avg_price": ack.avg_price,
+                    "status": execution_status(ack),
+                    "reconciled_after_interruption": True,
+                }
+            )
+        self._clear_mainnet_intent()
+        await self.alerts.send(
+            f"北斗实盘订单已完成交易所对账，停机开关仍生效：{intent.client_order_id}",
+            key="mainnet-order-reconciled",
+        )
+
+    async def _execute_mainnet_orders(
+        self,
+        orders: Sequence[PlannedOrder],
+        record: dict[str, Any],
+        *,
+        bar_open_ms: int,
+        decision_closes: Mapping[str, float],
+    ) -> list[ExecutionReport]:
+        limits, equity_cap = self.config.mainnet_limits, self.equity_cap
+        assert limits is not None and equity_cap is not None
+        await self._check_mainnet_open_orders()
+        if not orders:
+            return []
+        leverage: Mapping[str, int] = {}
+        if any(not order.reduce_only for order in orders):
+            try:
+                leverage = await self._mainnet_leverage()
+            except (ValueError, KeyError, TypeError, VenueError, MainnetExecutionBlocked) as exc:
+                logger.warning("mainnet leverage readback failed: %s", exc)
+        reports: list[ExecutionReport] = []
+        blocked: set[str] = set()
+        for order in orders:
+            snapshot = await take_snapshot(self.venue, self.managed_symbols())
+            if not order.reduce_only:
+                reason = limits.refusal(
+                    order, snapshot, equity_cap=equity_cap, day_start_equity=self.state.day_start_equity
+                )
+                if not self._mainnet_leverage_agrees(order.symbol, leverage):
+                    reason = reason or "MAINNET_LEVERAGE_READBACK"
+                if reason:
+                    blocked.add(reason)
+                    record.setdefault("skipped", []).append({"symbol": order.symbol, "reason": reason})
+                    continue
+            position = snapshot.positions.get(order.symbol)
+            step = self.rules[order.symbol].step_size
+            intent = MainnetOrderIntent(
+                order.symbol,
+                order.client_order_id,
+                order.side.value,
+                str(order.quantity),
+                str(amount(position.qty if position else 0.0)),
+                str(step),
+                order.reduce_only,
+                bar_open_ms,
+                decision_closes.get(order.symbol),
+            )
+
+            def save_intent(intent: MainnetOrderIntent = intent) -> None:
+                if not self.state.mainnet_order_intent:
+                    self.state.mainnet_order_intent = asdict(intent)
+                    self.store.save(self.state)
+
+            try:
+                report = await self._place(order, before_submit=save_intent)
+                submitted_here = bool(self.state.mainnet_order_intent)
+                if not submitted_here and report.ack is not None and self._mainnet_order_logged(report.ack):
+                    continue
+                rejected = submitted_here and report.status == "REJECTED" and report.ack is None
+                reconciled = submitted_here and await self._intent_agrees(intent, report.ack)
+                if rejected:
+                    positions = await self.venue.positions()
+                    position = positions.get(intent.symbol)
+                    rejected = intent.qty_before is not None and amount(position.qty if position else 0.0) == Decimal(
+                        intent.qty_before
+                    )
+                if report.status == "UNKNOWN" or not (reconciled or rejected):
+                    if not submitted_here:
+                        # An order exists that has no recorded pre-submit position. Keep it for manual reconciliation.
+                        self.state.mainnet_order_intent = asdict(intent) | {"qty_before": None}
+                        self.store.save(self.state)
+                    uncertain = ExecutionReport(
+                        order, "UNKNOWN", report.ack, report.error or "account and order have not been reconciled"
+                    )
+                    self._record_fill(uncertain, record, bar_open_ms=bar_open_ms, decision_closes=decision_closes)
+                    raise MainnetExecutionBlocked(f"mainnet order {intent.client_order_id} is unresolved")
+                self._record_fill(report, record, bar_open_ms=bar_open_ms, decision_closes=decision_closes)
+                self._clear_mainnet_intent()
+                reports.append(report)
+            except Exception:
+                if self.state.mainnet_order_intent:
+                    self._latch_mainnet_stop(intent)
+                raise
+        if blocked:
+            raise MainnetExecutionBlocked("mainnet increases refused: " + ", ".join(sorted(blocked)))
+        return reports
+
     async def _execute_orders(
         self,
         orders: Sequence[PlannedOrder],
@@ -1310,6 +1497,10 @@ class LiveEngine:
             for order in orders:
                 record["orders"].append({**order.to_dict(), "status": "DRY_RUN"})
             return []
+        if self.config.mainnet_limits is not None:
+            return await self._execute_mainnet_orders(
+                orders, record, bar_open_ms=bar_open_ms, decision_closes=decision_closes
+            )
         if self.order_concurrency <= 1 or len(orders) < 2:
             reports: list[ExecutionReport] = []
             failure: Exception | None = None
@@ -1638,16 +1829,25 @@ class LiveEngine:
         """
         sent: dict[str, int] = {}
         refused: dict[str, str] = {}
+        limits = self.config.mainnet_limits
         for symbol, leverage in wanted.items():
+            if limits is not None:
+                leverage = min(leverage, limits.leverage)
             if not reassert and self.state.leverage_set.get(symbol) == leverage:
                 continue
             try:
                 applied = await self.venue.set_leverage(symbol, leverage)
+                if limits is not None and applied != leverage:
+                    raise MainnetExecutionBlocked(
+                        f"leverage acknowledgement {applied} differs from requested {leverage}"
+                    )
             except (
                 Exception
             ) as exc:  # e.g. -4028 invalid leverage for this symbol: margin math falls back to config.leverage
                 logger.warning("leverage %sx refused for %s (%s); keeping the venue setting", leverage, symbol, exc)
                 refused[symbol] = str(exc)[:200]
+                if limits is not None:
+                    self.state.leverage_set.pop(symbol, None)
                 continue
             self.state.leverage_set[symbol] = sent[symbol] = int(applied)
         if refused:

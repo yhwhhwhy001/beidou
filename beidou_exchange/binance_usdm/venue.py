@@ -169,6 +169,18 @@ class BinanceUsdmVenue:
         payload = await self._client.post("/fapi/v1/leverage", {"symbol": symbol, "leverage": int(leverage)})
         return int(_float(payload.get("leverage"), float(leverage)))
 
+    async def configured_leverage(self) -> dict[str, int]:
+        payload = await self._client.get("/fapi/v1/symbolConfig", signed=True)
+        if not isinstance(payload, list):
+            raise VenueError("symbolConfig did not return a list")
+        return {str(row["symbol"]): int(str(row["leverage"])) for row in payload}
+
+    async def has_open_algo_orders(self) -> bool:
+        payload = await self._client.get("/fapi/v1/openAlgoOrders", signed=True)
+        if not isinstance(payload, list):
+            raise VenueError("openAlgoOrders did not return a list")
+        return bool(payload)
+
     async def leverage_brackets(self) -> dict[str, int]:
         """Maximum initial leverage of the smallest notional tier per symbol (``/fapi/v1/leverageBracket``)."""
         payload = await self._client.get("/fapi/v1/leverageBracket", signed=True)
