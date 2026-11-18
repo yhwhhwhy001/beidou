@@ -66,6 +66,10 @@ def _stamp(row: Mapping[str, Any]) -> datetime | None:
     return None
 
 
+def _restart_metadata(row: Mapping[str, Any]) -> bool:
+    return row.get("phase") == "SKIPPED" and row.get("reason") == ALREADY_REBALANCED_REASON and not row.get("orders")
+
+
 def cycle_health(
     rows: Sequence[Mapping[str, Any]],
     *,
@@ -77,7 +81,7 @@ def cycle_health(
 
     A failed cycle is a row with ``phase == "ERROR"`` (written since 2026-09-04); a
     guard-skipped cycle counts as a success, because the loop did the right thing.
-    Dry-run rows are excluded: they are rehearsals, not the loop doing its job.  So are the skip rows
+    Dry runs and records of an idempotent restart are excluded from the attempt count. So are the skip rows
     no process woke to write (`NO_WAKE_REASONS`): the bars a restart charges for the time no process
     ran, and the bars the failure backoff slept through.  Nothing attempted them, and as SKIPPED rows
     each would count as a success.  The bars are M-Q03's to charge; this rate is about the cycles that
@@ -90,7 +94,7 @@ def cycle_health(
     failure_days: set[str] = set()
     last_failure: str | None = None
     for row in rows:
-        if row.get("dry_run") or row.get("reason") in NO_WAKE_REASONS:
+        if row.get("dry_run") or _restart_metadata(row) or row.get("reason") in NO_WAKE_REASONS:
             continue
         stamp = _stamp(row)
         if stamp is None:
@@ -153,7 +157,7 @@ def schedule_health(
     by_bar: dict[int, list[Mapping[str, Any]]] = {}
     for row in live:
         bar = int(row["bar_open_ms"])
-        if bar in expected and row.get("reason") != ALREADY_REBALANCED_REASON:
+        if bar in expected and not _restart_metadata(row):
             by_bar.setdefault(bar, []).append(row)
     missing = sorted(expected - by_bar.keys())
     missed = sum(any(r.get("reason") in NO_WAKE_REASONS for r in group) for group in by_bar.values())
