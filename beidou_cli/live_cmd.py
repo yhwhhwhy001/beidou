@@ -55,6 +55,7 @@ from beidou_live.config import (
     build_pool,
     build_store,
     build_venue,
+    expects_multi_assets,
     http_trust_env,
     live_config,
     load_profile,
@@ -1104,6 +1105,7 @@ def report_daily(profile: str, paper: bool, day: str | None, out: str | None, ch
         expectations_from_evidence(_evidence_reports(registry)),
         probes_from_registry(registry),
         RiskBudgetParams.from_mapping(payload.get("risk_budget", {}) or {}),
+        usdt_only=not expects_multi_assets(payload),
         dataset=asdict(registry_dataset_problems(registry, data_root, _interval(payload))),
         vol_target=portfolio_params(payload).vol_target,
         # The policy, not `PortfolioParams` - `margin_cap` is a live-config field (D-016) and does not

@@ -934,31 +934,20 @@ def risk_budget_status(
     trades: Sequence[Mapping[str, Any]],
     params: RiskBudgetParams,
     attribution: Sequence[Mapping[str, Any]] = (),
+    *,
+    usdt_only: bool = False,
 ) -> dict[str, Any]:
-    """The whole P13 monitoring block: ALERT where a threshold is breached, BLIND where one cannot be read.
-
-    Each metric already refuses to invent a number, but the summary used to collapse "inside the bar"
-    and "no reading at all" into the same ``OK``.  On 2026-09-07 that is exactly what it did: L1-04 had
-    just re-pointed the slippage instrument at ``decision_close``, no trade row carried one yet, and the
-    top line of the report said OK while M-Q08 - one of the demo phase's two success criteria - had zero
-    usable fills.  ``BLIND`` is not a lesser ALERT; it says the question was not answered.
-
-    A breach still outranks a blind metric, and BLIND deliberately does not page: it clears itself once
-    the readings arrive, which is the "unactionable standing fact" ``daily_alerts`` keeps as a notice.
-    """
-    drawdown = drawdown_state(rows, params)
-    # Both rulers, side by side, because the gap between them IS the reading: on 2026-09-09 the equity
-    # path was 1.30% below its mark and the attributed path 0.23%, a factor of 5.6 on the same record.
-    # R8 acts on the second one; this block is where a reader can see why that choice is not cosmetic.
+    """Report P13 as ALERT on a breach, BLIND on missing readings, or OK when all readings pass."""
+    # Read the USDT field already present in old and new cycle records. Keep rows with missing USDT
+    # in place so the volatility window and gap checks still use the recorded bar times.
+    equity_rows = (
+        [dict(row, equity=(row.get("collateral") or {}).get("usdt_equity")) for row in rows] if usdt_only else rows
+    )
+    drawdown = drawdown_state(equity_rows, params)
+    # R8 uses the live strategy attribution series, independently of the account equity series.
     attributed = attributed_drawdown_state(rows, attribution, params)
-    # The third, added 2026-09-20 by the ruling in `usdt_drawdown_state`.  Deliberately NOT added to
-    # `unreadable` below: that list drives BLIND, which says a GATE could not be answered, and this
-    # metric gates nothing.  Letting a reporting-only reading turn the whole block BLIND would make the
-    # status mean "something here is unreadable" instead of "a threshold went unchecked", which is the
-    # same erosion in the other direction - a status that fires on things nobody acts on gets ignored
-    # on the day it fires on something somebody must.
-    tradable = usdt_drawdown_state(rows, params)
-    volatility = realised_vol(rows, params)
+    tradable = usdt_drawdown_state(equity_rows, params)
+    volatility = realised_vol(equity_rows, params)
     slippage = slippage_bps(trades, params, latest_ms=_latest_ms(rows), books_at=books_by_bar(rows))
     guards = guard_firings(rows, params)
     reasons: list[str] = []
@@ -966,11 +955,13 @@ def risk_budget_status(
     if attributed["enforced"] and attributed["action"]:
         reasons.append(f"归因回撤 {attributed['value']:.1%}（R8 口径），已执行：{attributed['action']}")
     if drawdown["action"]:
-        # Kept as a reason but named for what it is: this one is a notice, R8 does not act on it.
-        reasons.append(f"权益自高水位回撤 {drawdown['value']:.1%}（含抵押品重估，R8 不据此动作）")
+        basis = "USDT 权益" if usdt_only else "权益"
+        detail = "历史最大值，R8 不据此动作" if usdt_only else "含抵押品重估，R8 不据此动作"
+        reasons.append(f"{basis}自高水位回撤 {drawdown['value']:.1%}（{detail}）")
     if volatility["enforced"] and not volatility["inside"]:
         low, high = volatility["band"]
-        reasons.append(f"实现波动率 {volatility['value']:.1%} 已跑出 {low:.0%}-{high:.0%} 区间")
+        basis_prefix = "USDT 权益" if usdt_only else ""
+        reasons.append(f"{basis_prefix}实现波动率 {volatility['value']:.1%} 已跑出 {low:.0%}-{high:.0%} 区间")
     if slippage["enforced"] and not slippage["inside"]:
         # The breach, its error bar and its split, in the line that pages.  Quoting the point estimate
         # alone is how "5.5 > 4" read as a finding for two days while it sat 0.57 SE from the bar and
@@ -998,11 +989,17 @@ def risk_budget_status(
         for name, block in (("realised_vol", volatility), ("slippage", slippage))
         if not block["enforced"]
     ]
+    if usdt_only:
+        drawdown.pop("collateral_share", None)
+        if not tradable["enforced"]:
+            drawdown.update(value=None, why=tradable["why"])
+            unreadable.append({"metric": "drawdown", "why": str(tradable["why"])})
     return {
         "status": "ALERT" if reasons else ("BLIND" if unreadable else "OK"),
         "reasons": reasons,
         "notices": notices,
         "unreadable": unreadable,
+        "equity_basis": "USDT" if usdt_only else "total",
         "drawdown": drawdown,
         "attributed_drawdown": attributed,
         "usdt_drawdown": tradable,

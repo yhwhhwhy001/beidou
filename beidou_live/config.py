@@ -248,13 +248,16 @@ def live_config(profile: dict[str, Any], universe: Sequence[str], registry: Regi
         min_history_bars=int(portfolio.get("min_history_bars", 720)),
         # A pinned universe turns the daily re-rank into an observation; see `_refresh_universe`.
         universe_pinned=bool(registry.universe),
-        # DL-X1: the collateral mode the live record was produced under, asserted at startup.  Not part
-        # of `construction_fingerprint` on purpose - it describes the ACCOUNT, not the construction, so
-        # adding it must not reset M-010's evidence window the way a weight change would.
-        expect_multi_assets=bool((profile.get("venue", {}) or {}).get("multi_assets_margin", True)),
+        # DL-X1: the account mode asserted at startup, outside the strategy fingerprint.
+        expect_multi_assets=expects_multi_assets(profile),
         min_liq_distance=float((profile.get("risk_budget", {}) or {}).get("min_liq_distance", 10.0)),
         account_gate=account_gate(profile),
     )
+
+
+def expects_multi_assets(profile: Mapping[str, Any]) -> bool:
+    """Read the account mode shared by the startup check and daily risk report."""
+    return bool((profile.get("venue") or {}).get("multi_assets_margin", False))
 
 
 def account_gate(profile: Mapping[str, Any]) -> AccountGate | None:

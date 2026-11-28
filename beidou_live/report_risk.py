@@ -889,15 +889,21 @@ def _risk_budget_lines(block: Mapping[str, Any]) -> dict[str, Any]:
             return f"not enforced ({metric.get('why', 'no reason recorded')})"
         return fmt.format(metric["value"])
 
+    if block.get("equity_basis") == "USDT":
+        drawdowns = {
+            "drawdown (USDT)": number(tradable, "当前 {:.2%}") + f"，历史最大 {drawdown['value']:.2%}"
+            if tradable.get("enforced")
+            else number(tradable, "{:.2%}"),
+        }
+    else:
+        drawdowns = {
+            "drawdown": f"{drawdown.get('value', 0.0):.2%} of the {drawdown.get('rollback_at', 0.0):.0%} budget"
+            + (f" -> {drawdown['action']}" if drawdown.get("action") else ""),
+            "drawdown (可动用 USDT)": _tradable_drawdown_line(tradable),
+        }
     return {
         "status": block.get("status"),
-        "drawdown": f"{drawdown.get('value', 0.0):.2%} of the {drawdown.get('rollback_at', 0.0):.0%} budget"
-        + (f" -> {drawdown['action']}" if drawdown.get("action") else ""),
-        # Immediately under it, because the line above is the SAME account on a denominator half of
-        # which cannot trade, and a reader who sees only one of the two has the wrong number either way.
-        # Current first: "回撤是多少" was asked on 2026-09-20 and answered with the line above, which is
-        # the deepest reading ever and not today's.
-        "drawdown (可动用 USDT)": _tradable_drawdown_line(tradable),
+        **drawdowns,
         "realised vol": number(volatility, "{:.1%}") + f" band {volatility.get('band')}" + _vol_note(volatility),
         "slippage": number(slippage, "{:.2f} bps") + f" limit {slippage.get('limit')} bps",
         "guards": f"pause {guards.get('daily_loss_pause_bars')} / capped {guards.get('gross_capped_bars')} bars"

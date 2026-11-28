@@ -275,7 +275,7 @@ class LiveConfig:
     # DL-X1 / KILL-R19: the collateral mode the evidence was produced under.  Asserted at startup and
     # never set - flipping an account's margin mode under an open book has consequences the loop
     # cannot evaluate, so this refuses and hands the decision back.
-    expect_multi_assets: bool = True
+    expect_multi_assets: bool = False
     # M-Q06's floor, in daily-volatility units.  Alerts; never trades - the same separation
     # `risk_budget` makes, and for the same reason: rewriting position sizing from an instrument is a
     # different risk from measuring it.  Baseline measured 2026-09-07: nearest reachable liquidation
