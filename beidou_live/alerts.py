@@ -218,6 +218,14 @@ class WebhookAlerts:
         if self._last_sent.pop(self._scoped(key), None) is not None:
             self._save_state()
 
+    def retain_only(self, key: str | None) -> None:
+        """Keep the active finding's receipt in a dedicated cache, if it has one."""
+        active = self._scoped(key) if key is not None else None
+        kept = {name: sent_at for name, sent_at in self._last_sent.items() if name == active}
+        if kept != self._last_sent:
+            self._last_sent = kept
+            self._save_state()
+
     def _suppressed(self, key: str) -> bool:
         last = self._last_sent.get(key)
         return last is not None and (self._clock() - last) < self._window

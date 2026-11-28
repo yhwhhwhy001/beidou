@@ -46,6 +46,8 @@ from beidou_live.risk_budget import collateral_share as collateral_share
 from beidou_live.state import StateStore
 from beidou_shared.config import load_yaml
 
+RISK_BUDGET_ALERT_PREFIX = "风险预算告警："
+
 # A ratchet: raise it only in the commit that says why.  2026-09-08, 0.50 -> 0.76.  0.50 was declared
 # "not a derived threshold", placed between 0.13 measured 2026-09-05 and 1.0 for stage 1 deleted - and
 # that 0.13 came from a book where the probe reached one of sixteen names.  It now reaches four of
@@ -377,6 +379,8 @@ def _liquidity_to_close(
     return {
         "enforced": True,
         "bar": row.get("bar"),
+        "bar_open_ms": row.get("bar_open_ms"),
+        "held_directions": {symbol: 1 if notional > 0 else -1 for symbol, notional in book.items()},
         "decision_ms": decision_ms,
         "equity_u": row.get("equity"),
         "gross_before_u": gross_before,
@@ -787,7 +791,7 @@ BACKTEST_DAILY_VAR = {0.95: 0.013513, 0.99: 0.023229}
 BACKTEST_DAILY_ES = {0.95: 0.019489, 0.99: 0.028118}
 
 
-def tail_readings(store: StateStore, day: str, *, vol_target: float | None) -> dict[str, Any]:
+def tail_readings(store: StateStore, day: str, *, vol_target: float | None, usdt_only: bool = False) -> dict[str, Any]:
     """G4: the backtest's one-day VaR / ES in USDT at the day's last equity, and live days past the VaR.
 
     Beside DL-EX0 because sigma sizes a normal day, and read as a normal distribution it misplaces the bad
@@ -795,34 +799,54 @@ def tail_readings(store: StateStore, day: str, *, vol_target: float | None) -> d
     ES 2.77 sd, where a normal day would put them at 2.33 and 2.67, and its 95% day at 1.33 sd against 1.645
     (k = 0.60: 2.47 / 2.92 / 1.36).  The conversion multiplies by the equity `design_daily_sigma_u` scales.
 
-    The live day is `noise_scale`'s series compounded: total equity cycle to cycle, a step whose later
-    cycle re-baselined on a transfer skipped, bucketed by `_day_of` of the later cycle.  Measured over the
-    nine complete k=0.60 days of the live record (09-14 -> 09-22): it differs from the book's own
-    mark-to-market (attributed P&L + change in `unrealized`) by 0.42pp a day at most, and the two agree
-    on every day's side of both VaRs.  USDT equity does not: its daily move reads 1.90x (median), and on
-    that record it put one day past VaR 95% that neither of the others did.
+    Single-asset reports compound 24 adjacent hourly steps in recorded USDT equity per UTC day.
+    Transfers contribute a flat step. Missing USDT observations exclude the affected day.
 
     Only complete UTC days count, after the day the D-026 window opened and before `day`.  So a count
     never mixes two books, and an hourly run never scores a day that is still open.
     """
     rows = _cycles(store)
+
+    def equity_value(row: Mapping[str, Any]) -> float | None:
+        value = (row.get("collateral") or {}).get("usdt_equity") if usdt_only else row.get("equity")
+        return float(value) if isinstance(value, int | float) and math.isfinite(value) else None
+
     today = [row for row in rows if _day_of(row) == day]
-    equity = float(today[-1]["equity"]) if today else None
+    equity = equity_value(today[-1]) if today else None
+    basis = "USDT" if usdt_only else "total"
+    if usdt_only and equity is None:
+        return {"enforced": False, "why": "报告日缺少 USDT 权益", "equity_basis": basis, "equity_u": None}
     if vol_target is None or not math.isclose(vol_target, TAIL_VOL_TARGET):
         why = f"常量在 vol_target {TAIL_VOL_TARGET} 下量得，profile 是 {vol_target}：不换算，不计数"
-        return {"enforced": False, "why": why, "equity_u": equity}
+        return {"enforced": False, "why": why, "equity_basis": basis, "equity_u": equity}
     since = int(evidence_window(store).get("since_ms") or 0)
     inside = [row for row in rows if int(row.get("bar_open_ms") or 0) >= since]
     opened = _day_of(inside[0]) if inside else None
     growth: dict[str, float] = {}
+    steps: dict[str, set[int]] = {}
     for a, b in pairwise(inside):
-        if (b.get("external_flows") or {}).get("rebaselined") or float(a["equity"]) <= 0:
-            continue
         key = str(_day_of(b))
-        growth[key] = growth.get(key, 1.0) * float(b["equity"]) / float(a["equity"])
-    days = {key: value - 1.0 for key, value in growth.items() if opened is not None and opened < key < day}
+        left, right = equity_value(a), equity_value(b)
+        if left is None or left <= 0 or right is None:
+            continue
+        reset = (b.get("external_flows") or {}).get("rebaselined")
+        if usdt_only:
+            start, end = (int(row.get("as_of_ms") or row.get("bar_open_ms") or 0) for row in (a, b))
+            if end - start != DAY_MS // 24 or end in steps.setdefault(key, set()):
+                continue
+            steps[key].add(end)
+            if reset:
+                growth.setdefault(key, 1.0)
+        if not reset:
+            growth[key] = growth.get(key, 1.0) * right / left
+    days = {
+        key: value - 1.0
+        for key, value in growth.items()
+        if opened is not None and opened < key < day and (not usdt_only or len(steps[key]) == 24)
+    }
     out: dict[str, Any] = {
         "enforced": True,
+        "equity_basis": basis,
         "equity_u": equity,
         "days": len(days),
         "first_day": min(days, default=None),
@@ -1393,8 +1417,9 @@ def _tail_readings_lines(block: Mapping[str, Any]) -> dict[str, Any]:
             f"{len(past)} of {block.get('days')} (expected {_fmt_num(block.get(f'expected_past_var_{tag}'))})"
             + (f" {json_dumps(past)}" if past else "")
         )
+    basis = "USDT equity" if block.get("equity_basis") == "USDT" else "total equity"
     lines["live day"] = (
-        f"total equity, transfer steps skipped (noise_scale's); complete UTC days from "
+        f"{basis}, transfer steps skipped; complete UTC days from "
         f"{block.get('first_day') or '(none yet)'}, inside the D-026 window, before this report's day"
     )
     return lines

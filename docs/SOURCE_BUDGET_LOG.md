@@ -1969,6 +1969,9 @@ lines say why: `max_loss` is inside `construction_fingerprint`, so changing it c
 
 ## beidou_live
 
+2026-11-28，单资产风险日报复审。实测 17,971 行，超过原上限 17,920 行。新增 USDT 完整日校验、
+成交后仓位与退出状态核对、风险告警条件标识及去重缓存清理。按 1% 预留 182 行，上限为 18,153 行。
+
 ### 2026-11-18 分层网络只读诊断
 
 T2验收补齐分步DNS、已解析IP的TCP及SNI/证书验证TLS探测。独立探测使用统一时间预算，覆盖DNS阻塞、

@@ -1092,12 +1092,14 @@ def _evidence_reports(registry: Registry) -> dict[str, Any]:
 def report_daily(profile: str, paper: bool, day: str | None, out: str | None, check: bool, data_root: str) -> None:
     """Render the daily attribution report (with drift vs validation expectations) from the live state files."""
     from beidou_live.report_common import newest_day
+    from beidou_live.report_risk import RISK_BUDGET_ALERT_PREFIX
     from beidou_live.reports import daily_alerts, daily_markdown, daily_payload, expectations_from_evidence
 
     payload = load_profile(profile)
     store = _store_for(payload, paper)
     # Not the host clock's today: the hourly check's 00:10Z run is the one that closes yesterday (`newest_day`).
-    chosen = day or newest_day(store) or datetime.now(UTC).strftime("%Y-%m-%d")
+    latest_day = newest_day(store)
+    chosen = day or latest_day or datetime.now(UTC).strftime("%Y-%m-%d")
     registry = load_registry(payload.get("registry", "config/alpha_registry.yaml"))
     data = daily_payload(
         store,
@@ -1127,34 +1129,60 @@ def report_daily(profile: str, paper: bool, day: str | None, out: str | None, ch
     )
     click.echo(markdown)
     click.echo(f"已写入 {directory / f'{chosen}.md'}")
-    # The drift status was computed and then thrown away: nothing ever sent it anywhere.  Which
-    # findings page and which are only read is `daily_alerts`' decision and its docstring carries the
-    # reasoning; this function does the routing.  Notices go to stdout beside the report and touch
-    # neither the webhook nor the exit code, so an unactionable standing fact cannot hold the hourly
-    # health check red - which is what a construction-cadence count did for three days.
     alerts, notices = daily_alerts(data)
     for notice in notices:
         click.echo(f"提示 {chosen}：{notice}")
-    delivered = False
-    if alerts:
-        message = f"北斗日报 {chosen}：" + " | ".join(alerts)
-        click.echo(message, err=True)
-        # Every configured channel, not just the first: this path used to read `webhook_url` alone,
-        # so a channel added for redundancy would have covered the loop and not the daily check.
-        alert_config = payload.get("alerts", {}) or {}
-        daily = WebhookAlerts(
-            str(alert_config.get("webhook_url", "")),
-            secondary_url=str(alert_config.get("webhook_url_2", "")),
-            state_path=ALERT_DEDUP_STATE,
-            label=alert_label(payload),
+    risk = next((finding for finding in alerts if finding.startswith(RISK_BUDGET_ALERT_PREFIX)), None)
+    remaining, enabled = asyncio.run(
+        _page_daily_findings(
+            payload, chosen, alerts, data["risk_budget"], risk=risk, persist_risk=not paper and chosen == latest_day
         )
-        # A page already out inside the window is delivered: `send` would suppress it and answer False,
-        # which is how a duplicate used to print the "not delivered" line below.
-        delivered = daily.enabled and (daily.recently_sent(message) or asyncio.run(daily.send(message)))
-        if daily.enabled and not delivered:
+    )
+    if alerts:
+        click.echo(f"北斗日报 {chosen}：" + " | ".join(remaining or alerts), err=True)
+        if enabled and remaining:
             click.echo(f"提示 {chosen}：上面这条告警没有送达任何通道", err=True)
     if check and alerts:
-        raise SystemExit(REPORT_PAGED if delivered else 1)
+        raise SystemExit(1 if remaining else REPORT_PAGED)
+
+
+async def _page_daily_findings(
+    payload: dict[str, Any],
+    day: str,
+    alerts: list[str],
+    budget: dict[str, Any],
+    *,
+    risk: str | None,
+    persist_risk: bool,
+) -> tuple[list[str], bool]:
+    config = payload.get("alerts") or {}
+    primary, secondary = str(config.get("webhook_url", "")).strip(), str(config.get("webhook_url_2", "")).strip()
+    if not primary and not secondary:
+        return alerts, False
+    label = alert_label(payload)
+    other = list(alerts)
+    failed: list[str] = []
+    if persist_risk:
+        codes = budget.get("alert_codes") or []
+        key = "+".join(sorted(codes)) if risk and codes else None
+        # This cache outlives the hourly one and is scoped to one profile.
+        state = ALERT_DEDUP_STATE.with_name(f"alert-dedup-risk-{'mainnet' if label else 'demo'}.json")
+        if key or state.exists():
+            channel = WebhookAlerts(
+                primary, secondary_url=secondary, state_path=state, label=label, dedup_window_seconds=86_340
+            )
+            channel.retain_only(key)
+            if key and risk:
+                other.remove(risk)
+                message = f"北斗日报 {day}：{risk}"
+                if not channel.recently_sent(message, key=key) and not await channel.send(message, key=key):
+                    failed.append(risk)
+    if other:
+        channel = WebhookAlerts(primary, secondary_url=secondary, state_path=ALERT_DEDUP_STATE, label=label)
+        message = f"北斗日报 {day}：" + " | ".join(other)
+        if not channel.recently_sent(message) and not await channel.send(message):
+            failed.extend(other)
+    return failed, True
 
 
 def _changed_lines(since: datetime, until: datetime) -> dict[str, int] | None:

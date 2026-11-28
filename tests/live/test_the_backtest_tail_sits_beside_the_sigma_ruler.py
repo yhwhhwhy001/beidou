@@ -137,6 +137,19 @@ def test_a_day_is_compounded_like_the_backtests_not_summed(tmp_path: Path) -> No
     assert result["days"] == 1 and result["past_var_95"] == [_day(MIDNIGHT + DAY)] == result["past_var_99"]
 
 
+def test_usdt_tail_ignores_collateral_and_excludes_an_incomplete_day(tmp_path: Path) -> None:
+    rows = _path([15_000.0] * 24 + [10_000.0] * 72)
+    for index, row in enumerate(rows):
+        row["collateral"] = {"usdt_equity": 10_000.0}
+        if index == 48:
+            row["collateral"] = {}
+    result = tail_readings(_store(tmp_path, rows), _day(MIDNIGHT + 3 * DAY), vol_target=TAIL_VOL_TARGET, usdt_only=True)
+    assert result["equity_basis"] == "USDT"
+    assert result["equity_u"] == 10_000.0
+    assert result["days"] == 1
+    assert result["past_var_99"] == result["past_var_95"] == []
+
+
 def test_a_transfer_is_not_a_loss_day(tmp_path: Path) -> None:
     """A demo reset arrives as a TRANSFER and re-baselines the cycle; `noise_scale` skips that step, so does this."""
     flat = [10_000.0] * 72

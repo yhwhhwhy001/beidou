@@ -60,19 +60,25 @@ def test_the_daily_reading_names_the_position_whose_stop_is_arithmetic(tmp_path:
     store = StateStore(tmp_path / "live")
     store.save(
         LiveState(
+            last_bar_ms=123,
             exit_states={
                 # the live shape: one loud long past its ceiling, one quiet long well inside it
                 "LSKUSDT": {"direction": 1, "entry_price": 0.30, "extreme": 0.30, "unit": LSK_SIGMA},
                 "BTCUSDT": {"direction": 1, "entry_price": 60_000.0, "extreme": 60_000.0, "unit": 0.0156},
                 "GONEUSDT": {"direction": 0, "entry_price": None, "extreme": None, "unit": None},  # flat: not checked
-            }
+                "PROPOSEDUSDT": {"direction": -1, "entry_price": 1.0, "unit": 0.5},  # unfilled target
+            },
         )
     )
-    reading = exit_reachability(store, ExitParams(stop_loss=6.0, trailing_stop=0.0, take_profit=6.0))
+    params = ExitParams(stop_loss=6.0, trailing_stop=0.0, take_profit=6.0)
+    snapshot = {"book_complete": True, "bar_open_ms": 123, "held_directions": {"LSKUSDT": 1, "BTCUSDT": 1}}
+    reading = exit_reachability(store, params, snapshot)
     assert reading["checked"] == 2  # the flat symbol has no threshold to be unreachable
     assert [row["symbol"] for row in reading["unreachable"]] == ["LSKUSDT"]
     assert reading["unreachable"][0]["rule"] == STOP_LOSS
     assert reading["unreachable"][0]["ceiling"] == CEILING
+    stale = exit_reachability(store, params, dict(snapshot, bar_open_ms=122))
+    assert stale["checked"] == 0 and stale["why"]
 
 
 def test_a_long_take_profit_is_left_out_because_it_has_no_ceiling_rather_than_a_clear_one(tmp_path: Path) -> None:
@@ -83,11 +89,17 @@ def test_a_long_take_profit_is_left_out_because_it_has_no_ceiling_rather_than_a_
     which of the two a missing row means.
     """
     store = StateStore(tmp_path / "live")
-    store.save(exit_states := LiveState(exit_states={"LOUDUSDT": {"direction": 1, "entry_price": 1.0, "unit": 0.9}}))
+    store.save(
+        exit_states := LiveState(
+            last_bar_ms=123, exit_states={"LOUDUSDT": {"direction": 1, "entry_price": 1.0, "unit": 0.9}}
+        )
+    )
     assert exit_states.exit_states["LOUDUSDT"]["unit"] == 0.9  # 1/sigma = 1.11, under every shipped k
-    only_take_profit = exit_reachability(store, ExitParams(stop_loss=0.0, trailing_stop=0.0, take_profit=6.0))
+    params = ExitParams(stop_loss=0.0, trailing_stop=0.0, take_profit=6.0)
+    snapshot = {"book_complete": True, "bar_open_ms": 123, "held_directions": {"LOUDUSDT": 1}}
+    only_take_profit = exit_reachability(store, params, snapshot)
     assert only_take_profit["checked"] == 0 and only_take_profit["unreachable"] == []
     # The same symbol held SHORT is the mirror, and it is reported.
-    store.save(LiveState(exit_states={"LOUDUSDT": {"direction": -1, "entry_price": 1.0, "unit": 0.9}}))
-    shorted = exit_reachability(store, ExitParams(stop_loss=0.0, trailing_stop=0.0, take_profit=6.0))
+    store.save(LiveState(last_bar_ms=123, exit_states={"LOUDUSDT": {"direction": -1, "entry_price": 1.0, "unit": 0.9}}))
+    shorted = exit_reachability(store, params, dict(snapshot, held_directions={"LOUDUSDT": -1}))
     assert [row["symbol"] for row in shorted["unreachable"]] == ["LOUDUSDT"]

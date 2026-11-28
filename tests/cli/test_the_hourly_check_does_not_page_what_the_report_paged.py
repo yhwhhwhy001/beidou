@@ -21,12 +21,14 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 import yaml
 from click.testing import CliRunner, Result
 
 from beidou_cli import main
-from beidou_cli.live_cmd import REPORT_PAGED
+from beidou_cli.live_cmd import REPORT_PAGED, _page_daily_findings
+from beidou_live.alerts import WebhookAlerts
 from beidou_shared.config import load_yaml
 from tests.cli.test_the_daily_report_closes_the_day_its_newest_bar_belongs_to import BAR_23, HOUR, _cycle, _store
 from tests.live.test_the_membership_page_is_once_a_day import _LocalServer, _Webhook
@@ -103,6 +105,61 @@ def test_no_alert_exits_0(tmp_path: Path, channel: type[_Channel], monkeypatch: 
     result = _report(tmp_path)
     assert result.exit_code == 0, result.output
     assert channel.sent == []
+
+
+async def test_persistent_risk_alert_uses_the_condition_and_keeps_other_alerts_live(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = 10.0
+    messages: list[str] = []
+    normal_failure = "state.json 读不动"
+
+    def receive(request: httpx.Request) -> httpx.Response:
+        message = request.content.decode()
+        messages.append(message)
+        return httpx.Response(503 if normal_failure in message else 200)
+
+    def channel_with_clock(*args: Any, **kwargs: Any) -> WebhookAlerts:
+        return WebhookAlerts(
+            *args, **kwargs, clock=lambda: now, wall_clock=lambda: now, transport=httpx.MockTransport(receive)
+        )
+
+    monkeypatch.setattr("beidou_cli.live_cmd.WebhookAlerts", channel_with_clock)
+    monkeypatch.setattr("beidou_cli.live_cmd.ALERT_DEDUP_STATE", tmp_path / "hourly.json")
+    config = {"alerts": {"webhook_url": "https://example.invalid/hook"}}
+    high, low = "风险预算告警：实现波动率 25.7%", "风险预算告警：实现波动率 13.3%"
+    high_budget, low_budget = {"alert_codes": ["vol-high"]}, {"alert_codes": ["vol-low"]}
+
+    assert await _page_daily_findings(config, "2026-11-28", [high], high_budget, risk=high, persist_risk=True) == (
+        [],
+        True,
+    )
+    now += 3_600
+    updated = high.replace("25.7", "25.6")
+    assert await _page_daily_findings(
+        config, "2026-11-29", [updated, normal_failure], high_budget, risk=updated, persist_risk=True
+    ) == ([normal_failure], True)
+    assert len(messages) == 2 and high in messages[0] and normal_failure in messages[1] and "25.6" not in messages[1]
+
+    assert await _page_daily_findings(config, "2026-11-29", [low], low_budget, risk=low, persist_risk=True) == (
+        [],
+        True,
+    )
+    assert await _page_daily_findings(config, "2026-11-29", [high], high_budget, risk=high, persist_risk=True) == (
+        [],
+        True,
+    )
+    await _page_daily_findings(config, "2026-11-29", [], {}, risk=None, persist_risk=True)
+    assert await _page_daily_findings(config, "2026-11-29", [high], high_budget, risk=high, persist_risk=True) == (
+        [],
+        True,
+    )
+    now += 86_400
+    assert await _page_daily_findings(config, "2026-11-30", [high], high_budget, risk=high, persist_risk=True) == (
+        [],
+        True,
+    )
+    assert len(messages) == 6
 
 
 @pytest.fixture

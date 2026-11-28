@@ -124,6 +124,7 @@ from beidou_live.report_risk import (  # noqa: F401  (re-exported at its histori
     BACKTEST_DAILY_ES,
     BACKTEST_DAILY_VAR,
     BACKTEST_EXITS_PER_WEEK,
+    RISK_BUDGET_ALERT_PREFIX,
     RISK_COMPRESSION_LIMIT,
     TAIL_VOL_TARGET,
     _collateral_drift_lines,
@@ -216,6 +217,7 @@ def daily_payload(
     window = evidence_window(store)
     regime = regime_state(store, data_root)  # D-049: the state M-010 and the decay rule condition on
     flows = [row.get("external_flows") or {} for row in cycles]
+    closing = liquidity_to_close(store, day, root=data_root)
     return {
         "day": day,
         "cycles": len(cycles),
@@ -312,9 +314,9 @@ def daily_payload(
         # Beside the exit COUNT rather than inside it: that block says what the overlay did today,
         # and this says which thresholds it could not have reached whatever the price did.  A zero
         # count means both things at once until something separates them.
-        "exit_reachability": exit_reachability(store, exits),
+        "exit_reachability": exit_reachability(store, exits, closing),
         "noise_scale": noise_scale(store, day, vol_target=vol_target),
-        "tail": tail_readings(store, day, vol_target=vol_target),  # G4: the backtest tail beside the sigma ruler
+        "tail": tail_readings(store, day, vol_target=vol_target, usdt_only=usdt_only),
         # #8.10, reported only: the stablecoin peg, what the loop recorded going wrong on its way to the venue,
         # and the market's newest moves in units of its own vol.  Beside the book's tail, which it is not.
         "event_risk": event_risk(store, day, closes=closes, root=data_root),
@@ -334,7 +336,7 @@ def daily_payload(
         "data_family_parity": data_family_parity(store, data_root, fidelity),
         "margin": margin_and_rejections(store, since_ms=window["since_ms"], margin_cap=margin_cap),
         # 3.9, reported only: a full close is one market order, so what it costs is impact, not bars.
-        "liquidity_to_close": liquidity_to_close(store, day, root=data_root),
+        "liquidity_to_close": closing,
         "risk_adaptation": risk_adaptation(store, day),
         "probes": probe_rows(
             store,
@@ -386,7 +388,7 @@ def daily_alerts(payload: Mapping[str, Any]) -> tuple[list[str], list[str]]:
     if str(budget.get("status")) == "ALERT":
         # P13's ladder: its thresholds were fixed before the change went live.  R8 applies the attributed
         # rung in the loop after two cycles of grace (`LiveEngine._risk_ladder`); the rest only report.
-        alerts.append("风险预算告警：" + "；".join(str(r) for r in budget.get("reasons") or []))
+        alerts.append(RISK_BUDGET_ALERT_PREFIX + "；".join(str(r) for r in budget.get("reasons") or []))
     adaptation = payload.get("risk_adaptation") or {}
     if str(adaptation.get("status")) == "ALERT":
         # M-015: the weights stopped taking each symbol's volatility back out.  Loud rather than
@@ -876,12 +878,14 @@ def daily_markdown(payload: dict[str, Any]) -> str:
                     "pool_entered": json_dumps((payload.get("events") or {}).get("pool_entered") or []),
                     "pool_left": json_dumps((payload.get("events") or {}).get("pool_left") or []),
                     "pool_quarantined": json_dumps((payload.get("events") or {}).get("pool_quarantined") or []),
-                    "unreachable_thresholds": json_dumps(
+                    "unreachable_thresholds": (payload.get("exit_reachability") or {}).get("why")
+                    or json_dumps(
                         [
                             f"{row['symbol']} {row['rule']} k={row['k']:g} > {row['ceiling']:.2f}"
                             for row in (payload.get("exit_reachability") or {}).get("unreachable") or []
                         ]
                     ),
+                    "unmeasured_exit_symbols": (payload.get("exit_reachability") or {}).get("unmeasured") or [],
                 },
             ),
             ("Noise scale (DL-EX0)", _noise_scale_lines(payload.get("noise_scale") or {})),
