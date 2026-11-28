@@ -8,7 +8,7 @@ Checklist items #1.5 (exit rules) and #3.2 (stop-loss framework) of
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -50,7 +50,7 @@ def exit_and_pool_events(store: StateStore, day: str) -> dict[str, Any]:
     }
 
 
-def exit_reachability(store: StateStore, params: ExitParams | None) -> dict[str, Any]:
+def exit_reachability(store: StateStore, params: ExitParams | None, snapshot: Mapping[str, Any]) -> dict[str, Any]:
     """Held positions carrying an exit threshold that no price path can reach.
 
     `ExitParams.min_unit`'s comment carries the derivation and the live table; the short form is that a
@@ -69,13 +69,22 @@ def exit_reachability(store: StateStore, params: ExitParams | None) -> dict[str,
     """
     if params is None or not params.enabled:
         return {"checked": 0, "unreachable": [], "enabled": False}
-    state, _ = readable_state(store)
+    state, problem = readable_state(store)
+    if (
+        problem
+        or not snapshot.get("book_complete")
+        or not snapshot.get("bar_open_ms")
+        or (snapshot["bar_open_ms"] != state.last_bar_ms)
+    ):
+        return {"checked": 0, "unreachable": [], "enabled": True, "why": "缺少与退出状态对应的完整成交后仓位"}
     unreachable: list[dict[str, Any]] = []
+    unmeasured: list[str] = []
     checked = 0
-    for symbol, raw in sorted((state.exit_states or {}).items()):
-        held = int(raw.get("direction") or 0)
+    for symbol, held in sorted(snapshot["held_directions"].items()):
+        raw = state.exit_states.get(symbol, {})
         entry, unit = raw.get("entry_price"), raw.get("unit")
-        if held == 0 or not entry or unit is None:
+        if raw.get("direction") != held or not entry or unit is None:
+            unmeasured.append(symbol)
             continue
         sigma = max(float(unit), params.min_unit)  # `_unit_price`'s own floor, or the ceiling is a fiction
         ceiling = 1.0 / sigma
@@ -101,7 +110,7 @@ def exit_reachability(store: StateStore, params: ExitParams | None) -> dict[str,
                 unreachable.append(
                     {"symbol": symbol, "rule": rule, "k": k, "ceiling": cap, "sigma": sigma, "direction": held}
                 )
-    return {"checked": checked, "unreachable": unreachable, "enabled": True}
+    return {"checked": checked, "unreachable": unreachable, "enabled": True, "unmeasured": unmeasured}
 
 
 COUNTERFACTUAL_N_FOR_DECISION = 16  # a half-sigma per-event effect at t = 2; about two months at the rate above

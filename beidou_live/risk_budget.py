@@ -950,18 +950,21 @@ def risk_budget_status(
     volatility = realised_vol(equity_rows, params)
     slippage = slippage_bps(trades, params, latest_ms=_latest_ms(rows), books_at=books_by_bar(rows))
     guards = guard_firings(rows, params)
-    reasons: list[str] = []
+    reasons: dict[str, str] = {}
     notices: list[str] = []  # breaches read at review rather than paged; `daily_alerts` routes them
     if attributed["enforced"] and attributed["action"]:
-        reasons.append(f"归因回撤 {attributed['value']:.1%}（R8 口径），已执行：{attributed['action']}")
+        reasons[f"r8-{attributed['action']}"] = (
+            f"归因回撤 {attributed['value']:.1%}（R8 口径），已执行：{attributed['action']}"
+        )
     if drawdown["action"]:
         basis = "USDT 权益" if usdt_only else "权益"
         detail = "历史最大值，R8 不据此动作" if usdt_only else "含抵押品重估，R8 不据此动作"
-        reasons.append(f"{basis}自高水位回撤 {drawdown['value']:.1%}（{detail}）")
+        reasons[f"drawdown-{drawdown['action']}"] = f"{basis}自高水位回撤 {drawdown['value']:.1%}（{detail}）"
     if volatility["enforced"] and not volatility["inside"]:
         low, high = volatility["band"]
         basis_prefix = "USDT 权益" if usdt_only else ""
-        reasons.append(f"{basis_prefix}实现波动率 {volatility['value']:.1%} 已跑出 {low:.0%}-{high:.0%} 区间")
+        code = "vol-low" if volatility["value"] < low else "vol-high"
+        reasons[code] = f"{basis_prefix}实现波动率 {volatility['value']:.1%} 已跑出 {low:.0%}-{high:.0%} 区间"
     if slippage["enforced"] and not slippage["inside"]:
         # The breach, its error bar and its split, in the line that pages.  Quoting the point estimate
         # alone is how "5.5 > 4" read as a finding for two days while it sat 0.57 SE from the bar and
@@ -983,7 +986,10 @@ def risk_budget_status(
         # from noise, |reading - limit| > 2 SE - `decisive`, the test the line above already prints.  From
         # 09-17 it paged every hour at 5.1 +- 2.0 against 4.  `decisive` is None only with no reading at
         # all, and then it pages as before.  M-Q08 reads `slippage` itself, so its judgement does not move.
-        (notices if slippage.get("decisive") is False else reasons).append(line)
+        if slippage.get("decisive") is False:
+            notices.append(line)
+        else:
+            reasons["slippage"] = line
     unreadable = [
         {"metric": name, "why": str(block.get("why", ""))}
         for name, block in (("realised_vol", volatility), ("slippage", slippage))
@@ -996,7 +1002,8 @@ def risk_budget_status(
             unreadable.append({"metric": "drawdown", "why": str(tradable["why"])})
     return {
         "status": "ALERT" if reasons else ("BLIND" if unreadable else "OK"),
-        "reasons": reasons,
+        "reasons": list(reasons.values()),
+        "alert_codes": list(reasons),
         "notices": notices,
         "unreadable": unreadable,
         "equity_basis": "USDT" if usdt_only else "total",
