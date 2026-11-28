@@ -34,7 +34,6 @@ MAINNET_ONLY: dict[str, Any] = {
     "venue.rest_url": "https://fapi.binance.com",
     "venue.api_key_env": "BEIDOU_MAINNET_API_KEY",
     "venue.api_secret_env": "BEIDOU_MAINNET_API_SECRET",
-    "venue.multi_assets_margin": False,
     "registry": "config/alpha_registry.mainnet.yaml",
     "portfolio.vol_target": 0.50,
     "risk_budget.deescalate_at": 0.49,
@@ -86,6 +85,7 @@ def _differences(left: Any, right: Any, at: str = "") -> set[str]:
 
 def test_the_profiles_differ_in_exactly_these_keys() -> None:
     demo, mainnet = _flat(DEMO), _flat(MAINNET)
+    assert demo["venue.multi_assets_margin"] is mainnet["venue.multi_assets_margin"] is False
     assert demo.keys() == mainnet.keys()
     assert {key for key in demo if demo[key] != mainnet[key]} == set(MAINNET_ONLY)
     assert {key: mainnet[key] for key in MAINNET_ONLY} == MAINNET_ONLY

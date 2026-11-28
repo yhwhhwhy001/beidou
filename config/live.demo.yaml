@@ -8,13 +8,8 @@ venue:
   api_key_env: BEIDOU_BINANCE_API_KEY
   api_secret_env: BEIDOU_BINANCE_API_SECRET
   recv_window_ms: 10000
-  # DL-X1 / KILL-R19: what the account's collateral mode IS, verified against demo-fapi 2026-09-07
-  # (multiAssetsMargin true; all 18 open positions on `cross`, spelled lowercase).  Startup asserts
-  # this and refuses to run when it differs - it never sets it, because changing an account's margin
-  # mode under an open book has consequences the loop cannot evaluate.  This is a record of the state
-  # the live evidence was produced in, not a preference: equity that floats with collateral prices is
-  # a different book from the one the backtest describes, and the backtest models no collateral at all.
-  multi_assets_margin: true
+  # DL-X1 / KILL-R19: Demo uses single-asset USDT margin. Startup verifies the mode without setting it.
+  multi_assets_margin: false
 market_data:
   trust_env: false
   rest_url: https://fapi.binance.com               # public, unauthenticated reads only (D-002)

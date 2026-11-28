@@ -80,7 +80,35 @@ def test_at_ten_past_midnight_the_default_closes_the_day_that_just_ended(tmp_pat
     # The files at 00:10Z on 09-05: the 23:00 bar of 09-04 closed at 00:00Z, and its row is the newest.
     _store(tmp_path, [_cycle(BAR_23 - HOUR), _cycle(BAR_23)])
     assert _run(tmp_path) == [DAY]
-    assert _written(tmp_path, DAY)["cycles"] == 2, "the 23:00 bar is in the report of the day it belongs to"
+    report = _written(tmp_path, DAY)
+    assert report["cycles"] == 2, "the 23:00 bar is in the report of the day it belongs to"
+    assert report["risk_budget"]["status"] == "BLIND"
+    assert report["risk_budget"]["drawdown"]["value"] is None
+
+
+def test_demo_report_checks_usdt_risk_across_a_collateral_accounting_change(tmp_path: Path) -> None:
+    rows = []
+    usdt = 10_000.0
+    for index in range(241):
+        usdt *= 1.002 if index % 2 else 0.998
+        row = _cycle(BAR_23 - (240 - index) * HOUR)
+        equity = usdt + (9_000.0 if index < 120 else 0.0)
+        row.update(equity=equity, collateral={"equity": equity, "usdt_equity": usdt})
+        rows.append(row)
+    _store(tmp_path, rows)
+
+    assert _run(tmp_path, "--check") == [DAY]
+    report = _written(tmp_path, DAY)
+    risk = report["risk_budget"]
+    assert report["equity_end"] == usdt
+    assert risk["equity_basis"] == "USDT"
+    assert risk["drawdown"]["value"] < 0.01
+    assert risk["realised_vol"]["inside"]
+    assert risk["realised_vol"]["bars"] == 240
+    assert not report["collateral_drift"]
+    markdown = (tmp_path / "out" / f"{DAY}.md").read_text(encoding="utf-8")
+    assert "Collateral repricing" not in markdown
+    assert "drawdown (USDT)" in markdown
 
 
 def test_the_first_bar_of_the_new_day_moves_the_default_on(tmp_path: Path) -> None:

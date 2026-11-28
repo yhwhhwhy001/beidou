@@ -163,6 +163,7 @@ def daily_payload(
     risk_budget: RiskBudgetParams | None = None,
     dataset: Mapping[str, Any] | None = None,
     *,
+    usdt_only: bool = False,
     vol_target: float | None = None,
     margin_cap: float | None = None,
     data_root: str | Path = ".beidou/data",
@@ -176,7 +177,10 @@ def daily_payload(
     cycles = [row for row in store.read_jsonl(store.cycles_path) if _day_of(row) == day]
     trades = [row for row in store.read_jsonl(store.trades_path) if _day_of(row) == day]
     attributions = [row for row in store.read_jsonl(store.attribution_path) if _day_of(row) == day]
-    equities = [float(row["equity"]) for row in cycles if row.get("equity") is not None]
+    equity_values = (
+        (row.get("collateral") or {}).get("usdt_equity") if usdt_only else row.get("equity") for row in cycles
+    )
+    equities = [float(value) for value in equity_values if value is not None]
     by_strategy: dict[str, float] = {}
     by_symbol: dict[str, float] = {}
     commissions = funding = realized = 0.0
@@ -226,7 +230,7 @@ def daily_payload(
         "equity_change_pct": (equities[-1] / equities[0] - 1.0) if len(equities) >= 2 and equities[0] else None,
         # L1-10: the last cycle's split of that equity into USDT and collateral.  Rows written before the
         # engine recorded it carry nothing, and nothing is what gets reported - not a zero.
-        "collateral": latest(cycles, "collateral"),
+        "collateral": None if usdt_only else latest(cycles, "collateral"),
         # The report's P&L headline, on USDT only (operator, 2026-09-30).  `equity_*` above stay in the json.
         "usdt_pnl": usdt_pnl(
             store.read_jsonl(store.cycles_path), day, baseline=(risk_budget or RiskBudgetParams()).usdt_baseline
@@ -260,6 +264,7 @@ def daily_payload(
             store.read_jsonl(store.trades_path),
             risk_budget or RiskBudgetParams(),
             store.read_jsonl(store.attribution_path),
+            usdt_only=usdt_only,
         ),
         # DL-D4 / M-011: do the T+1 archive and what the loop could actually read agree on the buckets
         # they share?  The whole same-source contract is this one number, and until now `metrics_parity`
@@ -268,11 +273,9 @@ def daily_payload(
         "metrics_parity": metrics_parity_status(
             sorted(cycles[-1].get("universe") or []) if cycles else [], data_root, now=now or datetime.now(UTC)
         ),
-        # The instrument the 2026-09-08 ruling owes: the denominator stays total equity, so the
-        # pro-cyclical amplifier is an ACCEPTED risk - and an accepted risk with nothing measuring it is
-        # a sentence.  Beside `risk_budget` rather than inside it on purpose: it is not a threshold and
-        # it must never page.
-        "collateral_drift": collateral_drift(_cycles(store), store.read_jsonl(store.attribution_path)),
+        "collateral_drift": (
+            {} if usdt_only else collateral_drift(_cycles(store), store.read_jsonl(store.attribution_path))
+        ),
         "drift": drift_check(store, expectations or {}),
         "evidence_window": window,
         # O3, beside the window rather than inside it: `evidence_window` says how long the current
@@ -662,6 +665,17 @@ def weekly_markdown(payload: dict[str, Any]) -> str:
 
 
 def daily_markdown(payload: dict[str, Any]) -> str:
+    collateral_sections = (
+        [
+            (
+                "Collateral in equity (L1-10)",
+                dict(payload.get("collateral") or {"share": None, "why": "no cycle recorded it yet"}),
+            ),
+            ("Collateral repricing (RISK-G11)", _collateral_drift_lines(payload.get("collateral_drift") or {})),
+        ]
+        if (payload.get("risk_budget") or {}).get("equity_basis") != "USDT"
+        else []
+    )
     return render_markdown(
         f"Daily report {payload['day']}",
         [
@@ -677,20 +691,7 @@ def daily_markdown(payload: dict[str, Any]) -> str:
             # Second, because a date is the one finding here that has a deadline (E-PR16).
             ("未来 7 天日期翻转", _dated_switch_lines(payload.get("dated_switches") or {})),
             ("治理裁决入库（只报告）", _uncommitted_verdict_lines(payload.get("uncommitted_verdicts"))),
-            (
-                # L1-10: the ladder and the vol sizing divide by the line above, and on multi-assets
-                # margin that line carries BTC.  Printing the split is what lets a reader tell a
-                # drawdown the strategy caused from one the collateral did.  Reported, never enforced.
-                "Collateral in equity (L1-10)",
-                dict(payload.get("collateral") or {"share": None, "why": "no cycle recorded it yet"}),
-            ),
-            (
-                # L1-10's other half, and the instrument the 2026-09-08 ruling owes (RISK-G11).  It
-                # reached `reports/daily/*.json` and stopped there until 2026-09-09; the line a reader
-                # of the equity number above actually needs is `account_misleads`.
-                "Collateral repricing (RISK-G11)",
-                _collateral_drift_lines(payload.get("collateral_drift") or {}),
-            ),
+            *collateral_sections,
             (
                 # AC-L4: the same sentence as the line below it, one restart over.  RISK-P2 assumed a
                 # deployment restart costs late fills and a rebalance; this is where that stops being
