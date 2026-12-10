@@ -31,9 +31,10 @@ stamp() { date -u '+%Y-%m-%dT%H:%M:%SZ'; }
 # reach python through its environment rather than its argv: argv is readable by every user on the
 # machine through `ps` for as long as a send takes.
 notify() {
+  local delivery
   echo "[$(stamp)] FAIL $1: $2"
   if [ -n "${BEIDOU_ALERTS_WEBHOOK_URL:-}${BEIDOU_ALERTS_WEBHOOK_URL_2:-}" ]; then
-    BEIDOU_ALERTS_WEBHOOK_URL="${BEIDOU_ALERTS_WEBHOOK_URL:-}" BEIDOU_ALERTS_WEBHOOK_URL_2="${BEIDOU_ALERTS_WEBHOOK_URL_2:-}" \
+    if delivery="$(BEIDOU_ALERTS_WEBHOOK_URL="${BEIDOU_ALERTS_WEBHOOK_URL:-}" BEIDOU_ALERTS_WEBHOOK_URL_2="${BEIDOU_ALERTS_WEBHOOK_URL_2:-}" \
       "$REPO/.venv/bin/python" -c '
 import asyncio, os, sys
 from pathlib import Path
@@ -55,9 +56,18 @@ alerts = WebhookAlerts(
     dedup_window_seconds=window,
     label=sys.argv[5],
 )
-sys.exit(0 if asyncio.run(alerts.send(sys.argv[1], key=sys.argv[2])) else 1)
-' "北斗巡检失败（${1}）：${2}" "check-$1" "${4:-$SUPPORT/alert-dedup.json}" "${3:-}" "${NOTIFY_LABEL:-}" \
-      || echo "[$(stamp)] webhook did NOT deliver the line above (or it was a duplicate inside the window)"
+message, key = sys.argv[1:3]
+if alerts.recently_sent(message, key=key):
+    print("skipped duplicate")
+elif asyncio.run(alerts.send(message, key=key)):
+    print("accepted")
+else:
+    sys.exit(1)
+' "北斗巡检失败（${1}）：${2}" "check-$1" "${4:-$SUPPORT/alert-dedup.json}" "${3:-}" "${NOTIFY_LABEL:-}")"; then
+      echo "[$(stamp)] webhook $delivery ($1)"
+    else
+      echo "[$(stamp)] webhook did NOT deliver ($1)"
+    fi
   fi
 }
 # `verify`'s tolerance is 1e-9, and the reproduction's own float-level disagreement measures about

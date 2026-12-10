@@ -186,8 +186,8 @@ def _function(name: str) -> str:
 def _run_check_report(tmp_path: Path, url: str, code: int) -> subprocess.CompletedProcess[str]:
     """The script's `check_report` and `notify`, with `report daily` replaced by a stub that exits `code`."""
     repo, support = tmp_path / "repo", tmp_path / "support"
-    (repo / ".venv" / "bin").mkdir(parents=True)
-    support.mkdir()
+    (repo / ".venv" / "bin").mkdir(parents=True, exist_ok=True)
+    support.mkdir(exist_ok=True)
     python = repo / ".venv" / "bin" / "python"
     python.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n', encoding="utf-8")
     beidou = repo / ".venv" / "bin" / "beidou"
@@ -235,6 +235,19 @@ def test_the_check_pages_what_the_report_could_not(tmp_path: Path, webhook: tupl
     assert result.returncode == 0, result.stderr
     assert received == [f"北斗巡检失败（report）：北斗日报 2026-10-01：{PAGE} "], "the fallback, as before"
     assert "failed=1" in result.stdout
+
+
+def test_the_check_marks_a_successful_page_and_suppresses_its_duplicate(
+    tmp_path: Path, webhook: tuple[str, list[str]]
+) -> None:
+    url, received = webhook
+    first = _run_check_report(tmp_path, url, 1)
+    second = _run_check_report(tmp_path, url, 1)
+    assert first.returncode == second.returncode == 0
+    assert "webhook accepted" in first.stdout
+    assert "webhook skipped duplicate" in second.stdout
+    assert "webhook did NOT deliver" not in second.stdout
+    assert len(received) == 1
 
 
 def test_a_clean_report_is_ok_and_pages_nothing(tmp_path: Path, webhook: tuple[str, list[str]]) -> None:

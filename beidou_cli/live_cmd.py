@@ -92,7 +92,6 @@ from beidou_live.verify import (
     cycle_clock,
     fetch_lag_seconds,
     last_cycle,
-    last_recorded_as_of_ms,
     last_recorded_governance_digest,
     last_recorded_registry_digest,
     last_scored_cycle,
@@ -826,7 +825,11 @@ def live_verify(profile: str, paper: bool, tolerance: float, check: bool, data_r
         model = model.without_books(list(state.stopped_books))
     universe = list(dict.fromkeys([*state.universe, *state.leaving])) or resolve_universe(payload, None, data_root)
     config = live_config(payload, universe, registry, dry_run=True)
-    market = build_market_data(payload)
+    scored_cycle = last_scored_cycle(store, bar_ms=state.last_bar_ms)
+    recorded_as_of = (scored_cycle or {}).get("as_of_ms")
+    recorded_as_of_ms = int(recorded_as_of) if isinstance(recorded_as_of, int | float) else None
+    source_bar_ms = state.last_bar_ms if recorded_as_of_ms is None else recorded_as_of_ms
+    market = build_market_data(payload, replay_close_ms=source_bar_ms + config.interval_ms)
 
     async def main() -> dict[str, Any]:
         try:
@@ -838,11 +841,11 @@ def live_verify(profile: str, paper: bool, tolerance: float, check: bool, data_r
                 required_history(model, config.history_bars),
                 state,
                 tolerance,
-                recorded_as_of_ms=last_recorded_as_of_ms(store),
+                recorded_as_of_ms=recorded_as_of_ms,
                 # How long after the bar closed the cycle being checked actually read it.  Six
                 # KILL-027 failures in 48h all came from cycles that fetched inside the venue's
                 # settle window; without this the alert could only say "it no longer reproduces".
-                fetch_lag=fetch_lag_seconds(last_scored_cycle(store)),
+                fetch_lag=fetch_lag_seconds(scored_cycle),
                 # P1-01: rank against the names the cycle itself declared (state.universe), not
                 # against `universe`, which adds the `leaving` symbols this reproduction fetches.
                 reference_symbols=list(state.universe) or universe,
@@ -850,7 +853,12 @@ def live_verify(profile: str, paper: bool, tolerance: float, check: bool, data_r
         finally:
             await market.aclose()
 
-    result = asyncio.run(main())
+    try:
+        result = asyncio.run(main())
+    except (httpx.TransportError, TimeoutError) as exc:
+        raise click.ClickException(f"复算行情读取失败（{type(exc).__name__}）") from exc
+    except httpx.HTTPStatusError as exc:
+        raise click.ClickException(f"复算行情读取失败（HTTP {exc.response.status_code}）") from exc
     result["last_cycle_clock"] = cycle_clock(last_cycle(store))
     click.echo(json.dumps(result, indent=2, sort_keys=True, default=str))
     if check and not result.get("ok"):

@@ -293,10 +293,11 @@ class AsyncPublicClient:
     async def server_time_ms(self) -> int:
         return int((await self.get("/fapi/v1/time"))["serverTime"])
 
-    async def klines(self, symbol: str, interval: str, limit: int) -> pd.DataFrame:
-        rows = await self.get(
-            "/fapi/v1/klines", {"symbol": symbol, "interval": interval, "limit": min(limit, MAX_KLINE_LIMIT)}
-        )
+    async def klines(self, symbol: str, interval: str, limit: int, *, end_ms: int | None = None) -> pd.DataFrame:
+        params = {"symbol": symbol, "interval": interval, "limit": min(limit, MAX_KLINE_LIMIT)}
+        if end_ms is not None:
+            params["endTime"] = end_ms
+        rows = await self.get("/fapi/v1/klines", params)
         return klines_to_frame(rows)
 
     async def premium_index(self) -> list[dict[str, Any]]:
@@ -304,12 +305,14 @@ class AsyncPublicClient:
         assert isinstance(payload, list)
         return payload
 
-    async def funding_rate(self, symbol: str, start_ms: int, limit: int = MAX_FUNDING_LIMIT) -> pd.DataFrame:
+    async def funding_rate(
+        self, symbol: str, start_ms: int, limit: int = MAX_FUNDING_LIMIT, *, end_ms: int | None = None
+    ) -> pd.DataFrame:
         """Settled funding rates since ``start_ms`` (one page; 1000 settlements cover a year of 8h funding)."""
-        rows = await self.get(
-            "/fapi/v1/fundingRate",
-            {"symbol": symbol, "startTime": int(start_ms), "limit": min(limit, MAX_FUNDING_LIMIT)},
-        )
+        params = {"symbol": symbol, "startTime": int(start_ms), "limit": min(limit, MAX_FUNDING_LIMIT)}
+        if end_ms is not None:
+            params["endTime"] = end_ms
+        rows = await self.get("/fapi/v1/fundingRate", params)
         return funding_to_frame(rows)
 
     async def ticker_24h(self) -> list[dict[str, Any]]:
