@@ -32,9 +32,11 @@ class PublicMarketData:
         concurrency: int = 4,
         client: AsyncPublicClient | None = None,
         trust_env: bool = True,
+        replay_close_ms: int | None = None,
     ) -> None:
         self._client = client or AsyncPublicClient(base_url, trust_env=trust_env)
         self._semaphore = asyncio.Semaphore(concurrency)
+        self._replay_close_ms = replay_close_ms
 
     @property
     def base_url(self) -> str:
@@ -53,7 +55,10 @@ class PublicMarketData:
     async def _one(self, symbol: str, interval: str, limit: int, now_ms: int) -> tuple[str, pd.DataFrame]:
         async with self._semaphore:
             try:
-                frame = await self._client.klines(symbol, interval, limit + 1)
+                if self._replay_close_ms is None:
+                    frame = await self._client.klines(symbol, interval, limit + 1)
+                else:
+                    frame = await self._client.klines(symbol, interval, limit + 1, end_ms=now_ms - 1)
             except httpx.HTTPStatusError as exc:
                 # A 400 is about THIS request, and on klines that is in practice an unknown symbol
                 # (-1121: delisted or renamed on mainnet).  Until 2026-09-25 it raised out of `gather` and
@@ -72,10 +77,15 @@ class PublicMarketData:
 
     async def closed_bars(self, symbols: Sequence[str], interval: str, limit: int) -> dict[str, pd.DataFrame]:
         now_ms = await self.server_time_ms()
+        if self._replay_close_ms is not None:
+            now_ms = min(now_ms, self._replay_close_ms)
         results = await gather_reads(*(self._one(symbol, interval, limit, now_ms) for symbol in symbols))
         return {symbol: frame.tail(limit).reset_index(drop=True) for symbol, frame in results}
 
     async def funding_rates(self, symbols: Sequence[str]) -> dict[str, float]:
+        if self._replay_close_ms is not None:
+            # The verifier's AlphaModel consumes settled history. The current premium index is not historical.
+            return {}
         wanted = set(symbols)
         rows = await self._client.premium_index()
         rates: dict[str, float] = {}
@@ -90,7 +100,11 @@ class PublicMarketData:
 
     async def _funding_one(self, symbol: str, start_ms: int) -> tuple[str, pd.Series]:
         async with self._semaphore:
-            frame = await self._client.funding_rate(symbol, start_ms)
+            if self._replay_close_ms is None:
+                frame = await self._client.funding_rate(symbol, start_ms)
+            else:
+                frame = await self._client.funding_rate(symbol, start_ms, end_ms=self._replay_close_ms)
+                frame = frame[frame["funding_time"] <= self._replay_close_ms]
         return symbol, funding_series(frame)
 
     async def funding_history(self, symbols: Sequence[str], start_ms: int) -> dict[str, pd.Series]:

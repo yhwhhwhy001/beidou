@@ -181,7 +181,8 @@ def test_the_scripts_notify_holds_the_daily_page_across_hours_and_an_hourly_save
 
     assert again.returncode == 0, again.stderr
     assert received == ["北斗巡检失败（membership）：落后 15 天", "北斗巡检失败（report）：滑点带外"]
-    assert "webhook did NOT deliver" in again.stdout, "the page two hours later is a duplicate inside the day"
+    assert "webhook skipped duplicate (membership)" in again.stdout
+    assert "webhook did NOT deliver" not in again.stdout
     daily_rows = json.loads((tmp_path / "support" / "alert-dedup-daily.json").read_text(encoding="utf-8"))
     shared_rows = json.loads((tmp_path / "support" / "alert-dedup.json").read_text(encoding="utf-8"))
     assert list(daily_rows) == ["check-membership"] and list(shared_rows) == ["check-report"]

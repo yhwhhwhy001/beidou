@@ -31,8 +31,11 @@ from __future__ import annotations
 from pathlib import Path
 
 import pandas as pd
+import pytest
 
 from beidou_alpha.ensemble import TargetWeights
+from beidou_data.binance_public import AsyncPublicClient
+from beidou_data.live_feed import PublicMarketData
 from beidou_live.state import LiveState, StateStore
 from beidou_live.verify import compare_targets, fetch_lag_seconds, last_scored_cycle
 
@@ -125,3 +128,40 @@ def test_the_lag_is_read_off_the_cycle_that_ran_the_model_not_off_a_restart(tmp_
     assert fetch_lag_seconds(scored) == 20.0
     assert fetch_lag_seconds(None) is None
     assert fetch_lag_seconds({"bar_open_ms": bar}) is None, "a row with no `at` says nothing"
+
+
+def test_saved_bar_uses_its_own_scored_cycle(tmp_path: Path) -> None:
+    store = StateStore(tmp_path / "live")
+    for bar in (100, 200):
+        store.append_cycle({"bar_open_ms": bar, "as_of_ms": bar, "contributions": {"tsmom": {"BTCUSDT": 1}}})
+    scored = last_scored_cycle(store, bar_ms=100)
+    assert scored is not None and scored["as_of_ms"] == 100
+    assert last_scored_cycle(store, bar_ms=300) is None
+
+
+async def test_reproduction_feed_requests_the_saved_bar_and_caps_funding(monkeypatch: pytest.MonkeyPatch) -> None:
+    hour = 3_600_000
+    bar = int(BAR.timestamp() * 1000)
+    close = bar + hour
+    requests = {}
+
+    async def get(path, params=None):
+        requests[path] = params
+        if path == "/fapi/v1/time":
+            return {"serverTime": close + hour}
+        if path == "/fapi/v1/klines":
+            return [[t, 1, 1, 1, 1, 1, t + hour - 1, 1, 1, 1, 1] for t in (bar - hour, bar, bar + hour)]
+        return [{"fundingTime": t, "fundingRate": "0.0001", "markPrice": "1"} for t in (bar, close, close + hour)]
+
+    client = AsyncPublicClient()
+    monkeypatch.setattr(client, "get", get)
+    try:
+        market = PublicMarketData(client=client, replay_close_ms=close)
+        bars = await market.closed_bars(["BTCUSDT"], "1h", 2)
+        funding = await market.funding_history(["BTCUSDT"], bar - hour)
+    finally:
+        await client.aclose()
+    assert bars["BTCUSDT"]["open_time"].tolist() == [bar - hour, bar]
+    assert funding["BTCUSDT"].index.tolist() == [BAR, BAR + pd.Timedelta(hours=1)]
+    assert requests["/fapi/v1/klines"]["endTime"] == close - 1
+    assert requests["/fapi/v1/fundingRate"]["endTime"] == close

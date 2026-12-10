@@ -406,10 +406,12 @@ def http_trust_env(value: Any) -> bool:
     return value
 
 
-def build_market_data(profile: dict[str, Any]) -> PublicMarketData:
+def build_market_data(profile: dict[str, Any], *, replay_close_ms: int | None = None) -> PublicMarketData:
     market = profile.get("market_data", {}) or {}
     return PublicMarketData(
-        str(market.get("rest_url", "https://fapi.binance.com")), trust_env=http_trust_env(market.get("trust_env", True))
+        str(market.get("rest_url", "https://fapi.binance.com")),
+        trust_env=http_trust_env(market.get("trust_env", True)),
+        replay_close_ms=replay_close_ms,
     )
 
 

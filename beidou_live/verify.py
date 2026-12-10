@@ -181,7 +181,7 @@ def last_cycle(store: StateStore) -> Mapping[str, Any] | None:
     return None
 
 
-def last_scored_cycle(store: StateStore) -> Mapping[str, Any] | None:
+def last_scored_cycle(store: StateStore, *, bar_ms: int | None = None) -> Mapping[str, Any] | None:
     """The newest cycle that actually ran the model - the one whose contributions ``state.json`` holds.
 
     Not ``last_cycle``: a restart writes a SKIPPED row with no contributions, and reading the lag off
@@ -189,7 +189,11 @@ def last_scored_cycle(store: StateStore) -> Mapping[str, Any] | None:
     number about a different event (the 12:04:40Z restart on 2026-09-12 read 280s).
     """
     for record in reversed(store.read_jsonl(store.cycles_path)):
-        if not record.get("dry_run") and record.get("contributions"):
+        if (
+            not record.get("dry_run")
+            and record.get("contributions")
+            and (bar_ms is None or record.get("bar_open_ms") == bar_ms)
+        ):
             return record
     return None
 
