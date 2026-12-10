@@ -57,9 +57,10 @@ class _Channel:
 
 
 @pytest.fixture
-def channel(monkeypatch: pytest.MonkeyPatch) -> Iterator[type[_Channel]]:
+def channel(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[type[_Channel]]:
     fake = type("Channel", (_Channel,), {"sent": [], "delivers": True, "recent": False})
     monkeypatch.setattr("beidou_cli.live_cmd.WebhookAlerts", fake)
+    monkeypatch.setattr("beidou_cli.live_cmd.ALERT_DEDUP_STATE", tmp_path / "alert-dedup.json")
     monkeypatch.setattr("beidou_live.reports.daily_alerts", lambda data: ([PAGE], []))
     yield fake
 
