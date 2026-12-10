@@ -114,6 +114,7 @@ class StateStore:
         self.directory.mkdir(parents=True, exist_ok=True)
         self.state_path = self.directory / "state.json"
         self.trades_path = self.directory / "trades.jsonl"
+        self.mainnet_handoff_path = self.directory / "mainnet-handoff.jsonl"
         self.attribution_path = self.directory / "attribution.jsonl"
         self.cycles_path = self.directory / "cycles.jsonl"
         self.heartbeat_path = self.directory / "heartbeat.json"
@@ -169,6 +170,9 @@ class StateStore:
 
     def append_trade(self, record: dict[str, Any]) -> None:
         self._append(self.trades_path, record)
+
+    def append_mainnet_handoff(self, record: dict[str, Any]) -> None:
+        self._append(self.mainnet_handoff_path, record)
 
     def append_attribution(self, record: dict[str, Any]) -> None:
         self._append(self.attribution_path, record)

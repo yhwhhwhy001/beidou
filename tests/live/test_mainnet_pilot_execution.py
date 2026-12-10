@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from decimal import ROUND_CEILING, Decimal
 from pathlib import Path
+from types import SimpleNamespace
 
+import httpx
 import pytest
 from click.testing import CliRunner
 
@@ -11,8 +14,9 @@ from beidou_alpha.panel import Panel
 from beidou_alpha.portfolio import PortfolioParams
 from beidou_cli import live_cmd
 from beidou_cli.live_cmd import live_kill_switch, live_run
-from beidou_live.engine import MAINNET_EQUITY_CAP_ENV, AccountGate, LiveEngine
-from beidou_live.mainnet_execution import MainnetExecutionBlocked, MainnetLimits
+from beidou_live.alerts import WebhookAlerts
+from beidou_live.engine import MAINNET_EQUITY_CAP_ENV, AccountGate, BreakerTripped, LiveEngine
+from beidou_live.mainnet_execution import PLANNED_GROSS_ENV, MainnetExecutionBlocked, MainnetLimits
 from beidou_live.rebalancer import PlannedOrder
 from beidou_live.state import StateStore
 from beidou_shared.types import OrderAck, OrderOutcomeUnknown, OrderRequest, Side
@@ -304,6 +308,116 @@ async def test_each_add_checks_gross_again_after_the_previous_fill(pilot: LiveEn
     assert pilot.store.load().mainnet_order_intent == {}
 
 
+async def test_batch_budget_rounds_and_sizes_all_adds_before_submitting(pilot: LiveEngine) -> None:
+    await pilot.startup()
+    orders = [_order(pilot, symbol) for symbol in pilot.managed_symbols()[:2]]
+    orders = [replace(order, quantity=order.quantity * 5) for order in orders]
+    requested = sum(order.quantity * Decimal(str(order.price)) for order in orders)
+    soft_cap = requested * Decimal("0.75")
+    hard_cap = requested * Decimal("0.90")
+    pilot.config = replace(
+        pilot.config, mainnet_limits=replace(LIMITS, planned_gross_usdt=soft_cap, gross_usdt=hard_cap)
+    )
+    record: dict = {"orders": []}
+    reports = await pilot._execute_orders(orders, record, bar_open_ms=1, decision_closes={})
+    assert len(reports) == 2
+    assert all(report.order.quantity < order.quantity for report, order in zip(reports, orders, strict=True))
+    assert sum(report.order.quantity * Decimal(str(report.order.price)) for report in reports) <= soft_cap
+    assert record["batch_budget"]["projected_gross_usdt"] <= float(soft_cap)
+    assert pilot.store.load().mainnet_order_intent == {}
+
+
+async def test_batch_flip_does_not_open_after_partial_reduction(
+    pilot: LiveEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await pilot.startup()
+    venue = pilot.venue
+    assert isinstance(venue, PilotVenue)
+    order = _order(pilot, pilot.managed_symbols()[0])
+    venue.qty[order.symbol] = float(order.quantity * 2)
+    venue.entry[order.symbol] = order.price
+    flip = replace(order, side=Side.SELL, quantity=order.quantity * 4)
+    pilot.config = replace(pilot.config, mainnet_limits=replace(LIMITS, planned_gross_usdt=Decimal("2000")))
+    place = venue.place_order
+
+    async def partial_reduction(request: OrderRequest) -> OrderAck:
+        assert request.reduce_only
+        ack = await place(replace(request, quantity=order.quantity))
+        return replace(ack, status="CANCELED")
+
+    monkeypatch.setattr(venue, "place_order", partial_reduction)
+    record: dict = {"orders": []}
+    reports = await pilot._execute_orders([flip], record, bar_open_ms=1, decision_closes={})
+    assert len(reports) == 1
+    assert reports[0].order.reduce_only
+    assert venue.qty[order.symbol] == pytest.approx(float(order.quantity))
+    assert record["skipped"] == [{"symbol": order.symbol, "reason": "BATCH_REDUCTION_NOT_CONFIRMED"}]
+    assert pilot.store.load().mainnet_order_intent == {}
+
+
+async def test_batch_preserves_daily_lock_and_records_the_held_cycle(pilot: LiveEngine) -> None:
+    await pilot.startup()
+    venue = pilot.venue
+    assert isinstance(venue, PilotVenue)
+    venue.balance -= float(LIMITS.daily_loss_usdt) + 1
+    pilot.config = replace(pilot.config, mainnet_limits=replace(LIMITS, planned_gross_usdt=Decimal("2000")))
+    order = _order(pilot, pilot.managed_symbols()[0])
+    record: dict = {"orders": []}
+    assert await pilot._execute_orders([order], record, bar_open_ms=1, decision_closes={}) == []
+    pilot._check_mainnet_pilot_completion(record)
+    assert venue.submissions == []
+    assert pilot.store.load().mainnet_pilot_day_stop == pilot.state.day
+    assert record["guard_reasons"] == ["MAINNET_DAILY_LOSS_LIMIT"]
+    assert record["batch_budget"]["blocking_reason"] == "MAINNET_DAILY_LOSS_LIMIT"
+    record["orders"].append({"reduce_only": False})
+    with pytest.raises(MainnetExecutionBlocked, match="daily loss stop"):
+        pilot._check_mainnet_pilot_completion(record)
+    record["orders"].clear()
+    pilot.config = replace(pilot.config, mainnet_attended=True)
+    with pytest.raises(MainnetExecutionBlocked, match="daily loss stop"):
+        pilot._check_mainnet_pilot_completion(record)
+
+
+async def test_batch_unknown_reduction_blocks_all_increases(pilot: LiveEngine) -> None:
+    await pilot.startup()
+    venue = pilot.venue
+    assert isinstance(venue, PilotVenue)
+    a, b = (_order(pilot, symbol) for symbol in pilot.managed_symbols()[:2])
+    venue.qty[a.symbol] = float(a.quantity)
+    venue.entry[a.symbol] = a.price
+    reduce = replace(a, reduce_only=True, side=Side.SELL)
+    venue.response_lost = True
+    pilot.config = replace(pilot.config, mainnet_limits=replace(LIMITS, planned_gross_usdt=Decimal("2000")))
+    with pytest.raises(MainnetExecutionBlocked, match="unresolved"):
+        await _execute(pilot, b, reduce)
+    assert venue.submissions == [reduce.client_order_id]
+    assert pilot.store.load().mainnet_order_intent["client_order_id"] == reduce.client_order_id
+    assert pilot.config.kill_switch_path.exists()
+
+
+async def test_batch_rechecks_hard_cap_after_a_price_jump(pilot: LiveEngine, monkeypatch: pytest.MonkeyPatch) -> None:
+    await pilot.startup()
+    venue = pilot.venue
+    assert isinstance(venue, PilotVenue)
+    a, b = (_order(pilot, symbol) for symbol in pilot.managed_symbols()[:2])
+    a = replace(a, quantity=a.quantity * 5)
+    b = replace(b, quantity=b.quantity * 5)
+    gross = sum(order.quantity * Decimal(str(order.price)) for order in (a, b))
+    pilot.config = replace(pilot.config, mainnet_limits=replace(LIMITS, planned_gross_usdt=gross, gross_usdt=gross + 1))
+    place = venue.place_order
+
+    async def jump_after_fill(request: OrderRequest) -> OrderAck:
+        ack = await place(request)
+        venue.prices[request.symbol] *= 4
+        return ack
+
+    monkeypatch.setattr(venue, "place_order", jump_after_fill)
+    with pytest.raises(MainnetExecutionBlocked, match=r"MAINNET_(GROSS|SYMBOL)_LIMIT"):
+        await _execute(pilot, a, b)
+    assert venue.submissions == [a.client_order_id]
+    assert pilot.store.load().mainnet_order_intent == {}
+
+
 async def test_total_loss_durably_ends_pilot_and_preserves_reductions(pilot: LiveEngine, monkeypatch) -> None:
     await pilot.startup()
     venue = pilot.venue
@@ -532,3 +646,383 @@ async def test_attended_final_readback_refuses_ordinary_open_orders(pilot: LiveE
 def test_approved_pilot_budget_is_an_upper_bound(fields: dict, cap: float, error: str) -> None:
     with pytest.raises(ValueError, match=error):
         replace(LIMITS, **fields).check_pilot_budget(cap)
+
+
+async def test_mainnet_flatten_stops_after_lost_receipt_and_recovers_above_cap(pilot: LiveEngine) -> None:
+    await pilot.startup()
+    venue = pilot.venue
+    assert isinstance(venue, PilotVenue)
+    first, second = pilot.managed_symbols()[:2]
+    for symbol in (first, second):
+        venue.qty[symbol] = -2.0
+        venue.entry[symbol] = venue.prices[symbol]
+    venue.balance = 21_000.0
+    venue.response_lost = True
+
+    with pytest.raises(MainnetExecutionBlocked, match="unresolved"):
+        await pilot.flatten()
+    (pending_id,) = venue.submissions
+    assert first not in await venue.positions() and venue.qty[second] == -2.0
+    assert pilot.store.load().mainnet_order_intent["client_order_id"] == pending_id
+    assert pilot.config.kill_switch_path.is_file()
+
+    resumed = _restart(pilot)
+    with pytest.raises(RuntimeError, match=r"above the 20,000\.00 cap"):
+        await resumed.startup()
+    with pytest.raises(MainnetExecutionBlocked, match="still unresolved"):
+        await resumed.reconcile_mainnet_order()
+    assert venue.submissions == [pending_id]
+    venue.hide_order = venue.response_lost = False
+
+    assert await resumed.reconcile_mainnet_order()
+    assert not await resumed.reconcile_mainnet_order()
+    assert venue.submissions == [pending_id]
+    assert pilot.config.kill_switch_path.is_file()
+    assert pilot.store.load().mainnet_order_intent == {}
+    trades = pilot.store.read_jsonl(pilot.store.trades_path)
+    assert [(row["status"], row["flatten"]) for row in trades] == [("UNKNOWN", True), ("FILLED", True)]
+    assert trades[-1]["reconciled_after_interruption"]
+
+    (remaining,) = await resumed.flatten()
+    assert remaining.order.reduce_only and remaining.status == "FILLED"
+    assert await venue.positions() == {}
+    assert venue.submissions.count(pending_id) == 1
+
+
+@pytest.mark.parametrize("mode", ["recover", "busy", "corrupt"])
+def test_mainnet_flatten_recovery_command(tmp_path, monkeypatch, mode: str) -> None:
+    profile = {"venue": {"rest_url": "https://fapi.binance.com"}}
+    store = StateStore(tmp_path)
+    state = store.load()
+    state.venue_host = GATE.host
+    state.mainnet_order_intent = {"reduce_only": True}
+    store.save(state)
+    if mode == "corrupt":
+        store.state_path.write_text("{")
+    original_state = store.state_path.read_bytes()
+    calls: list[str] = []
+
+    class RecoveryEngine:
+        def __init__(self, *args, **kwargs) -> None:
+            assert kwargs["state"].mainnet_order_intent == state.mainnet_order_intent
+
+        async def reconcile_mainnet_order(self) -> bool:
+            calls.append("reconcile")
+            return True
+
+        async def flatten(self) -> list:
+            pytest.fail("these cases must not submit orders")
+
+        async def aclose(self) -> None:
+            calls.append("close")
+
+    def engage(*args) -> Path:
+        calls.append("engage")
+        return tmp_path / "KILL_SWITCH"
+
+    lock_path = tmp_path / "account.lock"
+    monkeypatch.setattr(live_cmd, "account_lock_path", lambda _: lock_path)
+    monkeypatch.setattr(live_cmd, "load_profile", lambda *_: profile)
+    monkeypatch.setattr(live_cmd, "build_store", lambda *_, **__: store)
+    monkeypatch.setattr(live_cmd, "build_venue", lambda *_, **__: RecoveryEngine.__new__(RecoveryEngine))
+    monkeypatch.setattr(live_cmd, "build_model_from_profile", lambda *_: (None, None))
+    monkeypatch.setattr(live_cmd, "build_market_data", lambda *_: None)
+    monkeypatch.setattr(live_cmd, "resolve_universe", lambda *_: [])
+    monkeypatch.setattr(
+        live_cmd,
+        "live_config",
+        lambda *_, **__: replace(_config(tmp_path, account_gate=GATE), kill_switch_path=tmp_path / "KILL_SWITCH"),
+    )
+    monkeypatch.setattr(live_cmd, "engage_kill_switch", engage)
+    monkeypatch.setattr(live_cmd, "LiveEngine", RecoveryEngine)
+
+    args = ["--profile", "config/live.mainnet.yaml", "--mainnet"]
+    runner = CliRunner()
+    if mode == "busy":
+        with live_cmd.SingleInstanceLock(lock_path):
+            result = runner.invoke(live_cmd.live_flatten, [*args, "--yes"])
+        assert result.exit_code == 1 and "another mainnet writer is running" in result.output
+        assert calls == ["engage", "close"]
+    elif mode == "corrupt":
+        result = runner.invoke(live_cmd.live_flatten, [*args, "--yes"])
+        assert result.exit_code == 1 and "mainnet state is unreadable" in result.output
+        assert calls == ["engage", "close"]
+    else:
+        result = runner.invoke(live_cmd.live_flatten, [*args, "--reconcile-only"])
+        assert result.exit_code == 0, result.output
+        assert calls == ["reconcile", "close"]
+    assert store.state_path.read_bytes() == original_state
+
+
+@pytest.mark.parametrize("flags", [["--reconcile-only"], ["--mainnet", "--reconcile-only", "--yes"]])
+def test_reconciliation_is_a_separate_mainnet_read_mode(flags: list[str]) -> None:
+    result = CliRunner().invoke(live_cmd.live_flatten, flags)
+    assert result.exit_code == 1 and "--reconcile-only requires --mainnet" in result.output
+
+
+@pytest.mark.parametrize("delivery", ["accepted", "refused", "conditional_unreadable"])
+async def test_over_cap_stops_the_cycle_and_records_operator_handoff(
+    pilot: LiveEngine, monkeypatch, delivery: str
+) -> None:
+    await pilot.startup()
+    venue = pilot.venue
+    assert isinstance(venue, PilotVenue)
+    symbol = pilot.managed_symbols()[0]
+    venue.qty[symbol] = -2.0
+    venue.entry[symbol] = venue.prices[symbol]
+    venue.balance = 21_000.0
+    venue.algo_open = True
+    sent: list[str] = []
+
+    def deliver(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content)["content"]["text"])
+        return httpx.Response(200, json={"code": 123 if delivery == "refused" else 0})
+
+    async def conditional_unreadable() -> bool:
+        raise OSError("private error detail")
+
+    if delivery == "conditional_unreadable":
+        monkeypatch.setattr(venue, "has_open_algo_orders", conditional_unreadable)
+    pilot.alerts = WebhookAlerts("https://open.larksuite.com/mock", transport=httpx.MockTransport(deliver))
+
+    bar = pilot.clock.now_ms() - 3_605_000
+    failure = MainnetExecutionBlocked if delivery == "refused" else BreakerTripped
+    with pytest.raises(failure, match="MAINNET_EQUITY_LIMIT"):
+        await pilot.guarded_cycle(bar)
+    assert venue.submissions == []
+    assert pilot.store.load().mainnet_pilot_stop == "MAINNET_EQUITY_LIMIT"
+    assert pilot.config.kill_switch_path.is_file()
+    heartbeat = pilot.store.read_heartbeat()
+    assert heartbeat and heartbeat["phase"] == "ERROR"
+    snapshot, receipt = pilot.store.read_jsonl(pilot.store.mainnet_handoff_path)
+    assert snapshot["stage"] == "equity-cap"
+    assert snapshot["positions"] == {symbol: -2.0}
+    assert snapshot["gross_usdt"] == abs(2 * venue.prices[symbol])
+    assert snapshot["ordinary_open_orders"] == 0 and snapshot["pending_order"] is None
+    assert snapshot["conditional_orders_open"] is (None if delivery == "conditional_unreadable" else True)
+    assert receipt["delivered"] is (delivery != "refused")
+    assert len(sent) == 1 and symbol in sent[0] and "private error detail" not in sent[0]
+
+
+@pytest.mark.parametrize("mode", ["normal", "partial", "unknown", "ordinary", "conditional", "unreadable"])
+async def test_mainnet_operator_exit_readbacks(pilot: LiveEngine, monkeypatch, mode: str) -> None:
+    await pilot.startup()
+    venue = pilot.venue
+    assert isinstance(venue, PilotVenue)
+    first, second = pilot.managed_symbols()[:2]
+    for symbol in (first, second):
+        venue.qty[symbol] = -2.0
+        venue.entry[symbol] = venue.prices[symbol]
+    venue.balance = 21_000.0
+    if mode == "normal":
+        assert len(await pilot.flatten()) == 2
+    else:
+        if mode == "partial":
+            venue.fill_ratios[first] = 0.5
+        elif mode == "unknown":
+            venue.response_lost = True
+        elif mode == "conditional":
+            venue.algo_open = True
+        elif mode == "ordinary":
+
+            async def open_orders():
+                return [object()]
+
+            monkeypatch.setattr(venue, "open_orders", open_orders)
+        else:
+
+            async def unreadable():
+                raise OSError("positions unavailable")
+
+            monkeypatch.setattr(venue, "positions", unreadable)
+        with pytest.raises(MainnetExecutionBlocked):
+            await pilot.flatten()
+    evidence = pilot.store.read_jsonl(pilot.store.mainnet_handoff_path)
+    before, after = (row for row in evidence if row["stage"] != "alert-receipt")
+    assert before["stage"] == "exit-before"
+    assert before["positions"] == (None if mode == "unreadable" else {first: -2.0, second: -2.0})
+    assert after["stage"] == ("exit-after" if mode == "normal" else "exit-incomplete")
+    if mode == "normal":
+        assert after["positions"] == {} and after["conditional_orders_open"] is False
+    elif mode == "conditional":
+        assert not venue.submissions and after["conditional_orders_open"] is True
+    elif mode == "ordinary":
+        assert not venue.submissions and after["ordinary_open_orders"] == 1
+    elif mode == "unreadable":
+        assert not venue.submissions and not after["readback_complete"] and after["positions"] is None
+    else:
+        assert len(venue.submissions) == 1 and after["positions"][second] == -2.0
+        assert after["pending_order"] == (venue.submissions[0] if mode == "unknown" else None)
+
+
+async def test_equity_breach_between_orders_stops_the_remaining_increases(pilot: LiveEngine, monkeypatch) -> None:
+    await pilot.startup()
+    venue = pilot.venue
+    assert isinstance(venue, PilotVenue)
+    first, second = (_order(pilot, symbol) for symbol in pilot.managed_symbols()[:2])
+    place = venue.place_order
+
+    async def first_fill_then_breach(request: OrderRequest) -> OrderAck:
+        ack = await place(request)
+        venue.balance = 21_000.0
+        return ack
+
+    monkeypatch.setattr(venue, "place_order", first_fill_then_breach)
+    with pytest.raises(MainnetExecutionBlocked, match="MAINNET_EQUITY_LIMIT"):
+        await _execute(pilot, first, second)
+    assert venue.submissions == [first.client_order_id]
+    assert pilot.store.load().mainnet_pilot_stop == "MAINNET_EQUITY_LIMIT"
+    assert pilot.config.kill_switch_path.is_file()
+
+
+@pytest.mark.parametrize("extra", [["--armed", "--mainnet"], ["--dry-run"]])
+def test_budget_requires_paper_or_the_attended_mainnet_entry(monkeypatch, extra: list[str]) -> None:
+    monkeypatch.setenv(PLANNED_GROSS_ENV, "180")
+    result = CliRunner().invoke(live_run, ["--profile", "config/live.mainnet.yaml", *extra])
+    assert result.exit_code == 1
+    assert "requires mainnet-profile Paper or --attended-pilot" in result.output
+
+
+def test_attended_mainnet_requires_an_explicit_planning_budget(monkeypatch) -> None:
+    monkeypatch.delenv(PLANNED_GROSS_ENV, raising=False)
+    terminal = SimpleNamespace(isatty=lambda: True)
+    monkeypatch.setattr(live_cmd, "sys", SimpleNamespace(stdin=terminal, stdout=terminal, stderr=terminal))
+    result = CliRunner().invoke(
+        live_run,
+        ["--profile", "config/live.mainnet.yaml", "--armed", "--mainnet", "--attended-pilot", "--cycles", "1"],
+    )
+    assert result.exit_code == 1 and PLANNED_GROSS_ENV in result.output
+
+
+@pytest.mark.parametrize("planned", ["", "not-a-number", "NaN", "Infinity", "0", "200", "201"])
+def test_planned_gross_must_be_finite_positive_and_strictly_below_hard_cap(monkeypatch, planned: str) -> None:
+    for flag, limit in {
+        "ORDER_USDT": 100,
+        "SYMBOL_USDT": 100,
+        "GROSS_USDT": 200,
+        "DAILY_LOSS_USDT": 10,
+        "LEVERAGE": 1,
+    }.items():
+        monkeypatch.setenv(f"BEIDOU_MAINNET_MAX_{flag}", str(limit))
+    monkeypatch.setenv(PLANNED_GROSS_ENV, planned)
+    with pytest.raises(ValueError, match=PLANNED_GROSS_ENV):
+        MainnetLimits.from_env(paper_balance=500)
+
+
+async def test_batch_quote_jump_on_last_fill_latches_the_hard_limit(pilot: LiveEngine, monkeypatch) -> None:
+    await pilot.startup()
+    venue = pilot.venue
+    assert isinstance(venue, PilotVenue)
+    order = _order(pilot, pilot.managed_symbols()[0])
+    gross = Decimal(str(order.price)) * order.quantity
+    candidate = replace(LIMITS, planned_gross_usdt=gross + 1, gross_usdt=gross + 2)
+    pilot.config = replace(pilot.config, mainnet_limits=candidate)
+    place = venue.place_order
+
+    async def jump_after_fill(request: OrderRequest) -> OrderAck:
+        ack = await place(request)
+        venue.prices[request.symbol] *= 2
+        return ack
+
+    monkeypatch.setattr(venue, "place_order", jump_after_fill)
+    with pytest.raises(MainnetExecutionBlocked, match="MAINNET_GROSS_LIMIT"):
+        await _execute(pilot, order)
+    assert venue.submissions == [order.client_order_id]
+    assert not pilot.store.load().mainnet_order_intent
+    assert pilot.store.load().mainnet_pilot_stop == "MAINNET_GROSS_LIMIT"
+    assert pilot.config.kill_switch_path.is_file()
+
+
+async def test_planned_budget_below_exchange_minimum_sends_nothing(pilot: LiveEngine) -> None:
+    await pilot.startup()
+    assert isinstance(pilot.venue, PilotVenue)
+    pilot.config = replace(pilot.config, mainnet_limits=replace(LIMITS, planned_gross_usdt=Decimal("1")))
+    order = _order(pilot, pilot.managed_symbols()[0])
+    record: dict = {"orders": []}
+    assert await pilot._execute_orders([order], record, bar_open_ms=1, decision_closes={}) == []
+    assert pilot.venue.submissions == []
+    assert record["skipped"] == [{"symbol": order.symbol, "reason": "BATCH_BUDGET_BELOW_MINIMUM"}]
+
+
+@pytest.mark.parametrize("signed", [False, True])
+def test_attended_budget_wiring_and_mainnet_signoff(tmp_path, monkeypatch, signed: bool) -> None:
+    for suffix, value in {
+        "EQUITY_USDT": 550,
+        "ORDER_USDT": 100,
+        "SYMBOL_USDT": 100,
+        "GROSS_USDT": 200,
+        "DAILY_LOSS_USDT": 10,
+        "LEVERAGE": 1,
+        "PLANNED_GROSS_USDT": 180,
+    }.items():
+        monkeypatch.setenv(f"BEIDOU_MAINNET_MAX_{suffix}", str(value))
+    monkeypatch.setenv("BEIDOU_MAINNET_PILOT_PRINCIPAL_USDT", "500")
+    monkeypatch.setenv("BEIDOU_ALERTS_WEBHOOK_URL", "https://open.larksuite.com/mock")
+    terminal = SimpleNamespace(isatty=lambda: True)
+    monkeypatch.setattr(live_cmd, "sys", SimpleNamespace(stdin=terminal, stdout=terminal, stderr=terminal))
+    monkeypatch.setattr(live_cmd, "signal", SimpleNamespace(SIGTERM=15, SIGINT=2, signal=lambda *_: None))
+    monkeypatch.setattr(live_cmd, "resolve_universe", lambda *_, **__: ["BTCUSDT"])
+    monkeypatch.setattr(live_cmd, "registry_evidence_problems", lambda *_, **__: [])
+    monkeypatch.setattr(
+        live_cmd, "registry_dataset_problems", lambda *_, **__: SimpleNamespace(blocking=[], advisory=[])
+    )
+    monkeypatch.setattr(live_cmd, "build_store", lambda *_, **__: StateStore(tmp_path / "state"))
+    release = live_cmd.venue_release
+    monkeypatch.setattr(
+        live_cmd,
+        "venue_release",
+        lambda *a, **kw: replace(release(*a, **kw), signoff_path=tmp_path / "ISOLATED_SIGNOFF"),
+    )
+
+    class MockVenue:
+        async def aclose(self) -> None:
+            pass
+
+    class MockEngine:
+        universe = ("BTCUSDT",)
+
+        def __init__(self, config, **kwargs) -> None:
+            assert config.mainnet_attended and not config.dry_run
+            assert config.mainnet_limits.planned_gross_usdt == 180
+            assert config.mainnet_limits.gross_usdt == 200
+            assert config.mainnet_limits.principal_usdt == 500
+            assert kwargs["pool"] is None
+            assert isinstance(kwargs["venue"], MockVenue)
+
+        async def run(self, cycles, **kwargs) -> int:
+            assert cycles == 1
+            return 1
+
+    monkeypatch.setattr(live_cmd, "build_market_data", lambda *_: MockVenue())
+    monkeypatch.setattr(live_cmd, "LiveEngine", MockEngine)
+    profile = str(Path("config/live.mainnet.yaml").resolve())
+    if signed:
+        from beidou_exchange.guard import mainnet_refusal
+
+        (tmp_path / "ISOLATED_SIGNOFF").write_text(f"profile: {profile}\n")
+
+        def build_venue(*args, mainnet):
+            assert mainnet_refusal(mainnet) is None
+            return MockVenue()
+
+        monkeypatch.setattr(live_cmd, "build_venue", build_venue)
+
+    result = CliRunner().invoke(
+        live_run,
+        [
+            "--profile",
+            profile,
+            "--armed",
+            "--mainnet",
+            "--attended-pilot",
+            "--cycles",
+            "1",
+            "--data-root",
+            str(tmp_path),
+        ],
+    )
+    if signed:
+        assert result.exit_code == 0, result.exception
+        assert "completed 1 cycle(s)" in result.output
+    else:
+        assert result.exit_code == 1 and "no operator sign-off" in str(result.exception)
