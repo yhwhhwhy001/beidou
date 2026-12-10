@@ -17,6 +17,7 @@ from beidou_cli import live_cmd
 from beidou_cli.live_cmd import live_run
 from beidou_data.manifest import ManifestCheck
 from beidou_live.deadman import LOOP_URL_ENV, MAINNET_URL_ENV, loop_url, mainnet_watch_problems
+from beidou_live.mainnet_execution import PLANNED_GROSS_ENV
 from beidou_live.state import StateStore
 
 WATCHED = ("https://hooks.example/one", "https://hooks.example/two")
@@ -113,6 +114,9 @@ def test_one_alert_is_admitted_only_in_the_foreground_trial(
         "BEIDOU_MAINNET_MAX_LEVERAGE": "5",
     }.items():
         monkeypatch.setenv(name, value)
+    monkeypatch.delenv(PLANNED_GROSS_ENV, raising=False)
+    if attended:
+        monkeypatch.setenv(PLANNED_GROSS_ENV, "180")
     flags = ["--attended-pilot", "--cycles", "1"] if attended else []
     result = CliRunner().invoke(live_run, [*MAINNET_ARGS, *flags])
     if message is None:

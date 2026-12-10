@@ -9,6 +9,7 @@ tracks mainnet prices.  It is NOT a substitute for demo execution evidence.
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Sequence
 from decimal import ROUND_DOWN, Decimal
 from pathlib import Path
@@ -60,7 +61,9 @@ class PaperVenue:
         except (ValueError, OSError):
             return
         self.balance = float(payload.get("balance", self.balance))
-        self.qty = {k: float(v) for k, v in payload.get("qty", {}).items()}
+        self.qty = {
+            symbol: self._restore_quantity(symbol, float(qty)) for symbol, qty in payload.get("qty", {}).items()
+        }
         self.entry = {k: float(v) for k, v in payload.get("entry", {}).items()}
         self.prices = {k: float(v) for k, v in payload.get("prices", {}).items()}
         self._next_id = int(payload.get("next_id", 1))
@@ -68,6 +71,17 @@ class PaperVenue:
             k: OrderAck(**{**v, "side": Side(v["side"]), "executed_qty": Decimal(str(v["executed_qty"]))})
             for k, v in payload.get("orders", {}).items()
         }
+
+    def _restore_quantity(self, symbol: str, quantity: float) -> float:
+        """Old Paper files may contain round-off from adding binary floats."""
+        rule = self._rules.get(symbol)
+        if rule is None or rule.step_size <= 0 or not math.isfinite(quantity):
+            return quantity
+        units = Decimal(str(quantity)) / rule.step_size
+        nearest = units.to_integral_value()
+        if abs(units - nearest) <= Decimal("1e-9"):
+            return float(nearest * rule.step_size)
+        return quantity
 
     def save(self) -> None:
         if self._state_path is None:
@@ -152,22 +166,22 @@ class PaperVenue:
         price = self.prices.get(request.symbol)
         if rule is None or price is None:
             raise VenueError(f"no rules/price for {request.symbol}", code=-1121)
-        qty = float(request.quantity)
+        qty = request.quantity
         current = self.qty.get(request.symbol, 0.0)
         if request.reduce_only:
             if current == 0.0 or (current > 0) == (request.side is Side.BUY):
                 raise VenueError("ReduceOnly Order is rejected", code=-2022)
-            qty = min(qty, abs(current))
+            qty = min(qty, abs(Decimal(str(current))))
         elif Decimal(str(price)) * request.quantity < rule.min_notional:
             raise VenueError("Order's notional must be no smaller than minNotional", code=-4164)
-        self._fill(request.symbol, qty * request.side.sign, price)
+        self._fill(request.symbol, float(qty) * request.side.sign, price)
         ack = OrderAck(
             request.symbol,
             request.client_order_id,
             str(self._next_id),
             request.side,
             "FILLED",
-            Decimal(str(qty)).quantize(rule.step_size, rounding=ROUND_DOWN),
+            qty.quantize(rule.step_size, rounding=ROUND_DOWN),
             price,
             request.reduce_only,
         )
@@ -178,7 +192,8 @@ class PaperVenue:
 
     def _fill(self, symbol: str, signed_qty: float, price: float) -> None:
         current = self.qty.get(symbol, 0.0)
-        new = current + signed_qty
+        # Keep venue-step arithmetic exact even when the exposed Position stores a float.
+        new = float(Decimal(str(current)) + Decimal(str(signed_qty)))
         fee = abs(signed_qty) * price * self.fee_rate
         self.balance -= fee
         self.income_log.append({"symbol": symbol, "incomeType": "COMMISSION", "income": -fee})

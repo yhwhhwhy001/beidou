@@ -288,24 +288,31 @@ L-B 的设计：
 
 - 必须带 `--yes`（:693-694）。
 - 先踩 kill switch，再平仓（:705-708）。开关写到指向这个账户的全部路径（:204-212）。
-- `state.json` 读不动也照样平（:715-719）。
+- Demo 的 `state.json` 读不动时可按交易所仓位平仓。主网需要同一工作目录下可读的账户状态，以便检查持久化的待核订单。
 - 平仓取交易所仓位，受管的与外来的一起，下 reduce-only 市价单（`beidou_live/engine.py:1122-1140`）。
 - kill switch 在时 guard 只放行降风险的写（`guard.py:43-49`、:92-93）。平仓单出得去，加风险的单出不去。
 - 限制：flatten 要能建模型、读 registry 与 universe（`beidou_cli/live_cmd.py:696-699`）。
   不依赖这些的 `flatten --raw` 属于 WP-R2（DL-Q8 ④）。
 
+### 人工值守单周期整批预算
+
+经签核的 `--attended-pilot` 入口要求显式设置 `BEIDOU_MAINNET_MAX_PLANNED_GROSS_USDT`。规划额须为正且严格小于 `BEIDOU_MAINNET_MAX_GROSS_USDT`。当前候选使用 180 USDT 规划和 200 USDT 逐单敞口校验做离线验收，实际限额由操作者签核。
+
+先执行已确认的减仓，再按剩余仓位、逐单限额与合约规则缩放新增方向。回执未知保留待核记录并暂停批次，部分减仓只按已确认仓位计算余量。每笔增险单前及批次结束后重读实际敞口。持仓因跳价超限时锁定新的增险单，交给值守人处置。规划值仅用于计算整批订单规模，市场价格变化会影响实际敞口。
+
 ### 7.2 mainnet 的回退顺序（设计）
 
-从 L-B 退回 L-A，顺序写死：
+主网循环在运行中读到权益超过上限时，持久锁定增险并结束当轮，生成值守交接告警。告警包括权益、仓位及 USDT 敞口、普通挂单数量、是否有条件挂单与待核订单。交易所读回字段为空时由值守人重新核对。交接记录和告警受理结果写到主网状态目录的 `mainnet-handoff.jsonl`。
 
-1. `beidou live kill-switch --profile <mainnet profile>`：停止加风险。不走网络。
-2. `beidou live flatten --profile <mainnet profile> --mainnet --yes`：平掉全部仓位。
-3. 读交易所仓位，确认为空。
-4. `launchctl bootout` mainnet 的 launchd 任务。
-5. 开 PR 删掉 `governance/MAINNET_ENABLED`（HC-3，操作者合并）。
+从 L-B 退回 L-A，按以下顺序执行。
 
-第 5 步必须在第 2 步之后。签字一撤，guard 在构造时就拒绝 mainnet（§4.1）。flatten 也就到不了 mainnet。
-那时仓位平不掉，要重新签字才能平（§8 Q-M4）。
+1. 在签核版本的运行目录执行 `beidou live kill-switch --profile <mainnet profile>`，停止增加风险。
+2. 停止主网循环。若由 launchd 托管，卸载对应的主网任务并确认账户锁已释放。
+3. 如有待核订单，执行 `beidou live flatten --profile <mainnet profile> --mainnet --reconcile-only`，按原订单 ID 核对终态和仓位。该模式保留停止开关。订单仍未知或状态文件不可读时，交由值守人核查交易所端。
+4. 值守人确认后，执行 `beidou live flatten --profile <mainnet profile> --mainnet --yes`，再确认仓位、普通挂单和条件挂单为空。退出途中若再次出现待核订单，回到第 3 步。
+5. 确认账户交接完成后，由操作者批准移除 `governance/MAINNET_ENABLED`。
+
+签核保留到订单对账和仓位处置完成。移除签核后，主网访问会被交易所客户端的准入保护拦截（§4.1）。
 
 从 L-C 退回 L-B：调低签字文件与 `max_equity_usdt` 里的上限，重签。
 资金划出是操作者在交易所的动作。会话不做任何资金划转。

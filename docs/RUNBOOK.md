@@ -387,8 +387,7 @@ launchctl bootout gui/$(id -u)/com.beidou.live && mv .beidou/live .beidou/live.$
 2026-10-19（切换方案 M7，操作者卡片「作为硬门」）：mainnet 循环有自己的 check，不与 demo 共用。共用的话，两个循环里
 任何一个活着它就是绿的。**没有 `BEIDOU_DEADMAN_MAINNET_URL`，或两个告警通道（`BEIDOU_ALERTS_WEBHOOK_URL` 与
 `_2`）缺一个，armed 的 mainnet `live run` 拒绝启动**（`deadman.mainnet_watch_problems`）。demo 不受这条约束。
-mainnet 的演练与上面循环那条相同，把 `com.beidou.live` 换成 `com.beidou.live-mainnet`，平仓用
-`beidou live flatten --profile config/live.mainnet.yaml --mainnet --yes`。
+主网断联告警的演练对应 `com.beidou.live-mainnet`。主网退出要先锁定增险并停止循环，按主网准入文档 §7.2 处理待核订单及平仓。
 
 - 循环只在 OK 周期 ping。ERROR 周期不 ping；护栏因行情陈旧跳过的周期也不 ping，那一根什么都没交易、没查退出。
   结果写进 `cycles.jsonl` 那一行的 `deadman`（`true` / `false`），没有 URL 时这一键不存在。

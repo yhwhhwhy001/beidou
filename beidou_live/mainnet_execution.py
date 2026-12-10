@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 import os
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation
 
+from beidou_exchange.rules import meets_min_notional, quantize_qty
 from beidou_live.rebalancer import PlannedOrder
 from beidou_live.reconciler import Snapshot
-from beidou_shared.types import OrderAck, Side
+from beidou_shared.types import InstrumentRules, OrderAck, Side
 
 PILOT_PRINCIPAL_ENV = "BEIDOU_MAINNET_PILOT_PRINCIPAL_USDT"
+PLANNED_GROSS_ENV = "BEIDOU_MAINNET_MAX_PLANNED_GROSS_USDT"
+MAINNET_EQUITY_LIMIT = "MAINNET_EQUITY_LIMIT"
 
 
 class MainnetExecutionBlocked(RuntimeError):
@@ -26,6 +31,7 @@ class MainnetLimits:
     daily_loss_usdt: Decimal
     leverage: int
     principal_usdt: Decimal
+    planned_gross_usdt: Decimal | None = None
 
     @classmethod
     def from_env(cls, *, paper_balance: float | None = None) -> MainnetLimits:
@@ -52,7 +58,16 @@ class MainnetLimits:
             raise ValueError(f"{PILOT_PRINCIPAL_ENV} must be set to the approved trial principal") from None
         if not principal.is_finite() or principal <= 0:
             raise ValueError(f"{PILOT_PRINCIPAL_ENV} must be positive and finite")
-        return cls(order, symbol, gross, daily_loss, int(leverage), principal)
+        raw_planned = os.environ.get(PLANNED_GROSS_ENV)
+        planned = None
+        if raw_planned is not None:
+            try:
+                planned = Decimal(raw_planned)
+            except InvalidOperation:
+                raise ValueError(f"{PLANNED_GROSS_ENV} must be positive and below the gross limit") from None
+            if not planned.is_finite() or not 0 < planned < gross:
+                raise ValueError(f"{PLANNED_GROSS_ENV} must be positive and below the gross limit")
+        return cls(order, symbol, gross, daily_loss, int(leverage), principal, planned)
 
     def check_pilot_budget(self, equity_cap: float) -> None:
         """Check the operator's signed pilot ceilings before connecting the execution client."""
@@ -89,7 +104,7 @@ class MainnetLimits:
         if not snapshot.account.can_trade or snapshot.foreign_positions:
             return "MAINNET_ACCOUNT_OR_POSITION_MISMATCH"
         if not math.isfinite(snapshot.equity) or not 0 < snapshot.equity <= equity_cap:
-            return "MAINNET_EQUITY_LIMIT"
+            return MAINNET_EQUITY_LIMIT
         if (
             day_start_equity is None
             or not math.isfinite(day_start_equity)
@@ -137,6 +152,95 @@ def amount(value: float) -> Decimal:
     return Decimal(str(value))
 
 
+def split_reductions(
+    orders: Sequence[PlannedOrder], snapshot: Snapshot
+) -> tuple[list[PlannedOrder], list[PlannedOrder]]:
+    """Keep risk-reducing legs separate even when the original order crossed zero."""
+    reductions, increases = [], []
+    for order in orders:
+        if order.reduce_only:
+            reductions.append(order)
+            continue
+        position = snapshot.positions.get(order.symbol)
+        if position is None or not math.isfinite(position.qty) or position.qty * order.side.sign >= 0:
+            increases.append(order)
+            continue
+        close_qty = min(abs(amount(position.qty)), order.quantity)
+        close_id = hashlib.sha256(order.client_order_id.encode()).hexdigest()[:24]
+        reductions.append(replace(order, quantity=close_qty, reduce_only=True, client_order_id=f"bd-close-{close_id}"))
+        if order.quantity > close_qty:
+            increases.append(replace(order, quantity=order.quantity - close_qty, current_notional=0.0))
+    return reductions, increases
+
+
+def budget_risk_increases(
+    orders: Sequence[PlannedOrder],
+    snapshot: Snapshot,
+    limits: MainnetLimits,
+    rules: Mapping[str, InstrumentRules],
+) -> tuple[list[PlannedOrder], list[dict[str, str]], dict[str, float | str | None]]:
+    """Budget from confirmed positions. Round down and never credit an unfilled reduction."""
+    ceiling = limits.planned_gross_usdt
+    assert ceiling is not None
+    exposures, problem = limits.checked_exposure(snapshot)
+    if snapshot.foreign_positions or snapshot.open_orders or not snapshot.account.can_trade:
+        problem = "MAINNET_ACCOUNT_OR_POSITION_MISMATCH"
+    standing = sum(exposures.values(), Decimal(0))
+    usable: list[tuple[PlannedOrder, Decimal, Decimal, InstrumentRules]] = []
+    skipped: list[dict[str, str]] = []
+    for order in orders:
+        current = snapshot.positions.get(order.symbol)
+        qty = current.qty if current else 0.0
+        mark = snapshot.prices.get(order.symbol, 0.0)
+        rule = rules.get(order.symbol)
+        reason = problem
+        if reason is None and qty * order.side.sign < 0:
+            reason = "BATCH_REDUCTION_NOT_CONFIRMED"
+        if reason is None and (
+            rule is None
+            or not rule.tradable
+            or not all(math.isfinite(p) and p > 0 for p in (mark, order.price))
+            or not order.quantity.is_finite()
+            or order.quantity <= 0
+        ):
+            reason = "BATCH_ORDER_UNPRICEABLE"
+        if reason is not None:
+            skipped.append({"symbol": order.symbol, "reason": reason})
+            continue
+        assert rule is not None
+        price = max(amount(mark), amount(order.price))
+        held = abs(amount(qty)) * price
+        standing += held - exposures.get(order.symbol, Decimal(0))
+        maximum = max(Decimal(0), min(limits.order_usdt, limits.symbol_usdt - held))
+        usable.append((order, min(order.quantity, maximum / price), price, rule))
+    requested = sum((maximum * price for _, maximum, price, _ in usable), Decimal(0))
+    remaining = max(Decimal(0), ceiling - standing)
+    factor = min(Decimal(1), remaining / requested) if requested else Decimal(0)
+    planned: list[PlannedOrder] = []
+    added = Decimal(0)
+    for order, maximum, price, rule in usable:
+        available = max(Decimal(0), remaining - added)
+        quantity = quantize_qty(min(maximum * factor, available / price), rule)
+        minimum_price = min(order.price, snapshot.prices[order.symbol])
+        if quantity <= 0 or not meets_min_notional(quantity, minimum_price, rule):
+            skipped.append({"symbol": order.symbol, "reason": "BATCH_BUDGET_BELOW_MINIMUM"})
+            continue
+        planned.append(replace(order, quantity=quantity))
+        added += quantity * price
+    return (
+        planned,
+        skipped,
+        {
+            "cap_usdt": float(ceiling),
+            "standing_gross_usdt": float(standing) if problem is None else None,
+            "planned_add_usdt": float(added),
+            "projected_gross_usdt": float(standing + added) if problem is None else None,
+            "scale": float(factor),
+            "blocking_reason": problem,
+        },
+    )
+
+
 @dataclass(frozen=True)
 class MainnetOrderIntent:
     symbol: str
@@ -146,7 +250,7 @@ class MainnetOrderIntent:
     qty_before: str | None
     step_size: str
     reduce_only: bool
-    bar_open_ms: int
+    bar_open_ms: int | None
     decision_close: float | None
 
     def agrees_with(self, ack: OrderAck | None, qty_now: float | None) -> bool:

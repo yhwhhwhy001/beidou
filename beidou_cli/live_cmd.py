@@ -23,6 +23,7 @@ import tarfile
 import tempfile
 import time
 from collections.abc import Iterable, Mapping
+from contextlib import nullcontext
 from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -79,7 +80,7 @@ from beidou_live.factor_loadings import archive_funding, archive_history, factor
 from beidou_live.health import STUCK_IN_ERROR_STREAK, cycle_health, schedule_health
 from beidou_live.inputs import required_history
 from beidou_live.lock import APP_SUPPORT, LockBusy, SingleInstanceLock, account_lock_path
-from beidou_live.mainnet_execution import MainnetLimits
+from beidou_live.mainnet_execution import PLANNED_GROSS_ENV, MainnetExecutionBlocked, MainnetLimits
 from beidou_live.paper import PaperVenue
 from beidou_live.ports import Venue
 from beidou_live.probe import probes_from_registry
@@ -364,11 +365,16 @@ def live_run(
     if mainnet and paper:
         raise click.ClickException("--mainnet and --paper together mean nothing: paper never reaches a venue")
     gate = account_gate(payload)
+    budgeted = PLANNED_GROSS_ENV in os.environ
+    if budgeted and (gate is None or not (paper or attended_pilot)):
+        raise click.ClickException(f"{PLANNED_GROSS_ENV} requires mainnet-profile Paper or --attended-pilot")
     if attended_pilot:
         if gate is None or not (armed and mainnet) or paper or dry_run or cycles != 1:
             raise click.ClickException("--attended-pilot requires an armed mainnet profile and --cycles 1")
         if not (sys.stdin.isatty() and sys.stdout.isatty() and sys.stderr.isatty()):
             raise click.ClickException("--attended-pilot requires a foreground terminal")
+        if not budgeted:
+            raise click.ClickException(f"--attended-pilot requires {PLANNED_GROSS_ENV} below the gross limit")
     release = venue_release(profile, payload, flag=mainnet)
     if gate is not None and armed and not (dry_run or paper) and (allow_unvalidated or symbols.strip()):
         raise click.ClickException("mainnet armed runs require validated evidence and the configured universe")
@@ -401,10 +407,10 @@ def live_run(
     config = live_config(payload, universe, registry, dry_run=dry_run)
     paper_dir = state_dir or (".beidou/paper-mainnet" if gate is not None else "")
     store = StateStore(_paper_state_dir(payload, paper_dir)) if paper else build_store(payload, dry_run=dry_run)
-    if gate is not None and not dry_run:
+    if gate is not None and (not dry_run or budgeted):
         try:
             limits = MainnetLimits.from_env(paper_balance=paper_balance if paper else None)
-            if not paper:
+            if not paper or budgeted:
                 limits.check_pilot_budget(gate.max_equity_usdt())
             config = replace(config, mainnet_limits=limits, mainnet_attended=attended_pilot)
         except (RuntimeError, ValueError) as exc:
@@ -865,61 +871,79 @@ def live_verify(profile: str, paper: bool, tolerance: float, check: bool, data_r
 @live.command("flatten")
 @click.option("--profile", default="config/live.demo.yaml", show_default=True)
 @click.option("--yes", is_flag=True, help="confirm closing every position with reduce-only market orders")
+@click.option("--reconcile-only", is_flag=True, help="check one pending mainnet order without submitting an order")
 @click.option("--mainnet", is_flag=True, help=MAINNET_OPTION_HELP)
 @click.option("--data-root", default=".beidou/data", show_default=True)
-def live_flatten(profile: str, yes: bool, mainnet: bool, data_root: str) -> None:
-    """Close all positions now (reduce-only market orders); works while the kill switch is engaged."""
-    if not yes:
+def live_flatten(profile: str, yes: bool, reconcile_only: bool, mainnet: bool, data_root: str) -> None:
+    """Close positions with reduce-only orders, or reconcile a pending mainnet order."""
+    if reconcile_only and (not mainnet or yes):
+        raise click.ClickException("--reconcile-only requires --mainnet and cannot be combined with --yes")
+    if not yes and not reconcile_only:
         raise click.ClickException("pass --yes to confirm flattening every position")
     _logging(False)
     payload = load_profile(profile)
+    gate = account_gate(payload)
+    release = venue_release(profile, payload, flag=mainnet)
     model, registry = build_model_from_profile(payload)
     universe = resolve_universe(payload, None, data_root)
     config = live_config(payload, universe, registry, dry_run=False)
-    # The same three conditions as `live run`, decided by the same guard: flatten is the command a mainnet
-    # rollback reaches for first (§7.2 step 2), so it must not be weaker or stronger than the loop it stops.
-    venue = build_venue(
-        payload,
-        (config.kill_switch_path, *config.kill_switch_paths),
-        mainnet=venue_release(profile, payload, flag=mainnet),
-    )
-    # L1-06: take the trading rights away BEFORE closing anything.  `flatten` used to leave the loop
-    # running, so the next cycle rebuilt every position it had just closed - the 2026-09-04 incident
-    # path, and the root KILL-R2 identified under the watchdog problem.  The switch is durable, so
-    # this also survives a restart: resuming is an explicit `beidou live kill-switch --release`.
-    engaged = engage_kill_switch(
-        payload, f"engaged by `beidou live flatten` {datetime.now(UTC).isoformat()}; release to resume\n"
-    )
-    click.echo(f"kill switch engaged: {engaged}")
-    store = build_store(payload, dry_run=False)  # flatten is a real action, never a rehearsal
-    # `StateStore.load` refuses a corrupt state.json, and `live run` inherits that refusal on purpose.
-    # This command must not.  Flatten reads the venue's positions and the instrument rules; the state
-    # file contributes nothing it needs.  An emergency exit that a half-written file can block is a
-    # worse failure than the one the refusal exists to prevent - and the file is most likely to be
-    # half-written exactly when the process died mid-cycle, which is when someone reaches for flatten.
-    try:
-        state = store.load()
-    except StateUnreadable as exc:
-        click.echo(f"state.json 读不动，用空状态继续平仓（平仓只需要交易所仓位）：{exc}", err=True)
-        state = LiveState()
-    engine = LiveEngine(
-        config,
-        model=model,
-        market=build_market_data(payload),
-        venue=venue,
-        clock=SystemClock(),
-        store=store,
-        state=state,
-    )
+
+    venue = build_venue(payload, (config.kill_switch_path, *config.kill_switch_paths), mainnet=release)
 
     async def main() -> None:
         try:
-            for item in await engine.flatten():
-                click.echo(json.dumps(item.to_dict(), default=str))
+            if not reconcile_only:
+                engaged = engage_kill_switch(
+                    payload, f"engaged by `beidou live flatten` {datetime.now(UTC).isoformat()}; release to resume\n"
+                )
+                click.echo(f"kill switch engaged: {engaged}")
+            # The same host lock as live run. A stopped writer must release the journal before handoff.
+            lock = SingleInstanceLock(account_lock_path(gate.host)) if gate is not None else nullcontext()
+            with lock:
+                store = build_store(payload, dry_run=False)
+                try:
+                    state = store.load()
+                except StateUnreadable as exc:
+                    if gate is not None:
+                        raise click.ClickException(
+                            "mainnet state is unreadable; verify pending orders with the operator"
+                        ) from exc
+                    click.echo(f"state.json 读不动，用空状态继续平仓（平仓只需要交易所仓位）：{exc}", err=True)
+                    state = LiveState()
+                execution_config = config
+                if reconcile_only and state.mainnet_order_intent.get("reduce_only") is False:
+                    execution_config = replace(config, mainnet_limits=MainnetLimits.from_env())
+                alert_config = (payload.get("alerts", {}) or {}) if gate is not None and not reconcile_only else {}
+                alerts = WebhookAlerts(
+                    str(alert_config.get("webhook_url", "")),
+                    secondary_url=str(alert_config.get("webhook_url_2", "")),
+                    label=alert_label(payload),
+                )
+                engine = LiveEngine(
+                    execution_config,
+                    model=model,
+                    market=build_market_data(payload),
+                    venue=venue,
+                    clock=SystemClock(),
+                    store=store,
+                    alerts=alerts,
+                    state=state,
+                )
+                if reconcile_only:
+                    recovered = await engine.reconcile_mainnet_order()
+                    click.echo(json.dumps({"reconciled": recovered, "pending_order": False}))
+                else:
+                    for item in await engine.flatten():
+                        click.echo(json.dumps(item.to_dict(), default=str))
         finally:
             await venue.aclose()
 
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except LockBusy as exc:
+        raise click.ClickException("another mainnet writer is running; stop it before handing off the account") from exc
+    except (MainnetExecutionBlocked, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
 
 
 # DL-L3: shared by every process that can alert, beside the lock and the kill switch.
