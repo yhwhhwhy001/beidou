@@ -208,14 +208,8 @@ if [ -f "$HOME/Library/LaunchAgents/com.beidou.live-mainnet.plist" ]; then
   PREFIX=
   NOTIFY_LABEL=
 fi
-# G10, operator ruling 2026-09-23: the point-in-time membership table stays rebuilt by hand, and this
-# says how far it trails.  Gated like the lines above because it is the alert the operator asked for.
-# It PAGES once a day, not hourly (second ruling, same day): a lag is a standing condition that waits
-# for a rebuild scheduled with the evidence, so its page carries a 23h59m window and a state file of
-# its own - see `notify`.  The log below still records a FAIL line every hour.  The command prints ONE
-# line, which is the whole page: the lag, the `--refresh D` a rebuild needs, and that a rebuild blocks
-# the armed start until the evidence is re-issued - 2026-09-18's bare rebuild is what the D-041 bridge
-# was built for.
+# Report PIT freshness independently of the nightly append. A failed append preserves the checked
+# table. The hourly log still counts every stale check, with daily deduplication of alerts.
 if output="$("$REPO/.venv/bin/beidou" data pool lag --check 2>&1)"; then
   echo "[$(stamp)] ok   membership: $output"
 else

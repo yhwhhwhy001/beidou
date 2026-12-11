@@ -110,6 +110,7 @@ from beidou_cli.research_panel import (
     _funding_facts,
     _load,
     _membership,
+    _pit_evidence_range,
     _require_funding,
     _resolve_symbols,
     _wants_metrics,
@@ -261,6 +262,7 @@ def research_validate(
     # already known here - afterwards the only thing left to do about it is to have not run it.
     combos = _grid(strategy, grid, entry.params)
     _refuse_an_undeclared_charge(strategy, registry_path, grid, len(combos), charge)
+    end, membership_before = _pit_evidence_range(root, universe_mode, end)
     chosen = _resolve_symbols(root, symbols, interval, universe_mode, profile_payload)
     # DL-D4 and DL-D5: carry the metrics or spot columns only when this strategy declares it reads
     # them, so a run that reads none does not pay for the alignment - and does not carry the one place
@@ -560,6 +562,10 @@ def research_validate(
         if hedged
         else against_basket(wf.oos_returns, oos_weights, bench, btc, bpy, basket_name=benchmark_basket(membership))
     )
+    dataset_manifest = build_manifest(root, interval)
+    if universe_mode == "pit" and membership_before != dataset_manifest.membership_sha256:
+        raise click.ClickException("研究运行期间时点成员表已更新，请在固定的数据快照上重试")
+
     report: dict[str, Any] = {
         "kind": "validation",
         "strategy": strategy,
@@ -592,7 +598,7 @@ def research_validate(
         # has a digest, the registry a fingerprint, the construction another - but the dataset did not, and
         # on 2026-09-04 the membership table was rebuilt monthly -> daily while the profile still described
         # it as monthly.  A verdict that cannot say which data produced it is a pointer waiting to go stale.
-        "dataset": build_manifest(root, interval).to_dict(),
+        "dataset": dataset_manifest.to_dict(),
         "folds": folds,
         "min_train": min_train,
         "purge": purge,

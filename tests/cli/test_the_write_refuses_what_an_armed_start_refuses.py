@@ -50,9 +50,8 @@ def _case(tmp_path: Path, declared: str) -> tuple[Path, Path, Path]:
     """A profile, a registry citing one report, and the data root that report was produced on.
 
     The report is a copy of the one the SHIPPED registry cites for tsmom, so it follows the shipped pair
-    through every re-issue and construction change.  Two fields of the copy are replaced: `dataset`, by
-    the fixture root's own manifest, and `verdict`, by WEAK_PASS - this file tests which halves the gate
-    asks, not whether tsmom's evidence clears.
+    through every re-issue and construction change.  The fixture supplies its own dataset manifest and covered dates. The verdict is WEAK_PASS so this
+    file tests which halves the gate asks.
     """
     root = tmp_path / "data"
     root.mkdir()
@@ -61,7 +60,11 @@ def _case(tmp_path: Path, declared: str) -> tuple[Path, Path, Path]:
     shipped = yaml.safe_load((ROOT / "config" / "alpha_registry.yaml").read_text(encoding="utf-8"))
     tsmom = next(entry for entry in shipped.pop("strategies") if entry["id"] == "tsmom")
     report = json.loads((ROOT / tsmom["evidence"]["report"]).read_text(encoding="utf-8"))
-    report.update(verdict="WEAK_PASS", dataset=build_manifest(root).to_dict())
+    report.update(
+        verdict="WEAK_PASS",
+        dataset=build_manifest(root).to_dict(),
+        range={"start": "2024-01-01T00:00:00Z", "end": "2024-01-30T23:00:00Z"},
+    )
     cited = tmp_path / "report.json"
     cited.write_text(json.dumps(report), encoding="utf-8")
 
@@ -118,8 +121,15 @@ def _sync_appended_bars(root: Path) -> None:
     KlineStore(root).append("ETHUSDT", "1h", pd.DataFrame({"open_time": [0], "close": [1.0]}))
 
 
+def _membership_appended(root: Path) -> None:
+    _membership(root, 31)
+
+
 def _membership_rebuilt(root: Path) -> None:
-    _membership(root, 180)
+    path = root / "membership.parquet"
+    table = pd.read_parquet(path)
+    table.loc[table.index[0], "BTCUSDT"] = False
+    table.to_parquet(path)
 
 
 @pytest.mark.parametrize(
@@ -127,10 +137,17 @@ def _membership_rebuilt(root: Path) -> None:
     [
         ("WEAK_PASS", lambda root: None, False),
         ("WEAK_PASS", _sync_appended_bars, False),  # advisory: printed, never refused
+        ("WEAK_PASS", _membership_appended, False),
         ("WEAK_PASS", _membership_rebuilt, True),  # the half the write did not ask until 2026-09-27
         ("FAIL", lambda root: None, True),
     ],
-    ids=["nothing-moved", "the-sync-appended-bars", "membership-rebuilt", "evidence-verdict-fail"],
+    ids=[
+        "nothing-moved",
+        "the-sync-appended-bars",
+        "membership-appended",
+        "membership-rebuilt",
+        "evidence-verdict-fail",
+    ],
 )
 def test_the_write_and_an_armed_start_give_one_answer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, declared: str, move: Callable[[Path], None], refused: bool

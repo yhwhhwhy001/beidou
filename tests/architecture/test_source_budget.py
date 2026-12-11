@@ -40,9 +40,9 @@ CEILING = {
     # 抬顶记录：docs/SOURCE_BUDGET_LOG.md#beidou_live
     "beidou_live": 18_536,
     # 抬顶记录：docs/SOURCE_BUDGET_LOG.md#beidou_cli
-    "beidou_cli": 9_738,
+    "beidou_cli": 10_140,
     # 抬顶记录：docs/SOURCE_BUDGET_LOG.md#beidou_data
-    "beidou_data": 3_769,
+    "beidou_data": 4_010,
     # 抬顶记录：docs/SOURCE_BUDGET_LOG.md#beidou_exchange
     "beidou_exchange": 924,
     # 抬顶记录：docs/SOURCE_BUDGET_LOG.md#beidou_shared

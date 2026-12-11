@@ -50,7 +50,9 @@ def _write_membership(august_dir: Path, root: Path) -> None:
         index=pd.DatetimeIndex([stamps.iloc[0], stamps.iloc[len(stamps) // 2]]),
         columns=list(SYMBOLS),
     )
-    membership.to_parquet(root / "membership.parquet")
+    membership.index = membership.index.normalize()
+    dates = pd.date_range(stamps.iloc[0].normalize(), stamps.iloc[-1].normalize(), freq="D")
+    membership.reindex(dates, method="ffill").to_parquet(root / "membership.parquet")
 
 
 def _validate(root: Path, out: Path, *extra: str) -> tuple[dict[str, Any], str]:

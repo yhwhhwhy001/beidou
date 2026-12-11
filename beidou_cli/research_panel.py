@@ -42,6 +42,7 @@ from beidou_alpha.signals import SIGNALS, get_signal
 from beidou_alpha.signals import register as register_signal
 from beidou_cli.research_feature_store import with_feature_store
 from beidou_cli.research_pool_gate import read_gated
+from beidou_data.membership_lineage import membership_content
 from beidou_data.pool import MEMBERSHIP_FILE, membership_at_bars, tenure_mask
 from beidou_data.store import SPOT_KLINE_KIND, FundingStore, KlineStore, MetricsStore
 from beidou_live.composition import load_panel, load_registry, portfolio_params, read_universe
@@ -73,6 +74,22 @@ def _membership_table(root: str) -> pd.DataFrame:
     index = pd.DatetimeIndex(table.index)
     table.index = index.tz_localize("UTC") if index.tz is None else index.tz_convert("UTC")
     return table.astype(bool)
+
+
+def _pit_evidence_range(root: str, universe_mode: str, end: str | None) -> tuple[str | None, str | None]:
+    """Keep research evidence on covered UTC dates before loading bars or charging trials."""
+    if universe_mode != "pit":
+        return end, None
+    table = _membership_table(root)
+    if table.empty:
+        raise click.ClickException("时点成员表为空，无法确定研究证据的时间范围")
+    limit = pd.Timestamp(table.index.max()).normalize() + pd.Timedelta(days=1)
+    if end is not None and pd.to_datetime(end, utc=True) > limit:
+        raise click.ClickException(f"PIT 证据的结束时间不得晚于 {limit.isoformat()}（不含）")
+    if end is None:
+        end = limit.date().isoformat()
+        click.echo(f"PIT 证据使用 {end} UTC 之前有成员记录的时段")
+    return end, membership_content(table)
 
 
 def _pit_table(root: str, profile: Mapping[str, Any] | None) -> pd.DataFrame:

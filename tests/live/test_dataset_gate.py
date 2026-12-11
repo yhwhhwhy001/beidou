@@ -51,6 +51,8 @@ def _report(tmp_path: Path, data_root: Path, *, with_manifest: bool = True, univ
         payload["dataset"] = build_manifest(data_root).to_dict()
     if universe_mode is not None:
         payload["universe_mode"] = universe_mode
+    if universe_mode == "pit":
+        payload["range"] = {"end": "2024-01-30T23:00:00Z"}
     path = tmp_path / "report.json"
     path.write_text(json.dumps(payload), encoding="utf-8")
     return path
@@ -167,6 +169,16 @@ def test_a_report_written_without_a_dataset_check_still_renders(tmp_path: Path) 
     payload = daily_payload(store, "2025-09-02")
     assert payload["dataset"] == {"blocking": [], "advisory": []}
     assert daily_markdown(payload)
+
+
+def test_a_content_addressed_pit_report_requires_a_range_end(tmp_path: Path) -> None:
+    root = _data_root(tmp_path)
+    report = _report(tmp_path, root, universe_mode="pit")
+    payload = json.loads(report.read_text("utf-8"))
+    payload.pop("range")
+    report.write_text(json.dumps(payload), "utf-8")
+    check = registry_dataset_problems(_registry_citing(report), data_root=root)
+    assert check.blocking == ["tsmom: PIT evidence is missing its UTC range end"]
 
 
 def test_a_pit_report_is_not_blocked_by_the_universe_file_at_startup(tmp_path: Path) -> None:

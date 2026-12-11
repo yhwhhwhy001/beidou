@@ -29,8 +29,8 @@ strategies:
       crowding_cut: 0.7
       crowding_penalty: 0.5
     evidence:                   # k = 0.50, pre-registered 4f5a175e
-      report: reports/research/tsmom-validation-20261118T090358Z.json
-      sha256: cb49aa70a0c722702da3b0221c7a2c7ef14f6015fb91a105da3f4b55a6b5bd69
+      report: reports/research/tsmom-validation-20261210T153111Z.json
+      sha256: 364e97e25f357bb549a217c77aba146c685d4401e7a090dfd635e9fe838393d0
       verdict: WEAK_PASS
     probe:                      # remeasured at k = 0.50 on the registered PIT snapshot
       accepted_by: operator

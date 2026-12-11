@@ -62,6 +62,7 @@ from beidou_cli.research_panel import (
     _load,
     _membership,
     _model,
+    _pit_evidence_range,
     _require_funding,
     _resolve_mined,
     _resolve_symbols,
@@ -182,6 +183,7 @@ def research_mine(
                 "round is one selection however wide the space.  Wait for the next window, or pass "
                 "--reauthorize '<D-decision and reason>'; the reason is recorded in the shortlist report."
             )
+    end, membership_before = _pit_evidence_range(root, universe_mode, end)
     chosen = _resolve_symbols(root, symbols, interval, universe_mode, profile_payload)
     # DL-D4: `metrics=True`, for the reason `research decompose` states one function up - enumeration
     # happens after the panel exists, so the panel cannot be conditioned on what will be enumerated.
@@ -284,6 +286,10 @@ def research_mine(
         f"({json.dumps(search.rejected)}) space={search.space_digest} "
         f"on {len(panel.symbols)} symbols x {len(panel.index)} bars"
     )
+    dataset_manifest = build_manifest(root, interval)
+    if universe_mode == "pit" and membership_before != dataset_manifest.membership_sha256:
+        raise click.ClickException("研究运行期间时点成员表已更新，请在固定的数据快照上重试")
+
     reports_dir = Path(out).parent if out else Path("reports/research")
     prior_run = _prior_search(search, reports_dir)
     if prior_run is not None and not reauthorize and not measure:
@@ -419,7 +425,7 @@ def research_mine(
         "range": [str(panel.index[0]), str(panel.index[-1])],
         "costs": cost.__dict__,
         "funding_inputs": _funding_facts(entries, panel),
-        "dataset": build_manifest(root, interval).to_dict(),
+        "dataset": dataset_manifest.to_dict(),
         "outcomes": {
             "evaluated": search.evaluated,
             "dropped_by_caps": dropped_by_caps,  # counted before the complexity/lookback checks fire
