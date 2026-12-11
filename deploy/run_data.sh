@@ -60,6 +60,10 @@ echo "[$(stamp)] data spot"
 "$BEIDOU" data spot || { echo "[$(stamp)] FAIL data spot"; fail=1; }
 echo "[$(stamp)] data metrics"
 "$BEIDOU" data metrics || { echo "[$(stamp)] FAIL data metrics"; fail=1; }
+# Advance only closed UTC dates after the archive syncs. The command checks staged data against
+# the cited Demo, candidate and Mainnet evidence before replacing the research membership table.
+echo "[$(stamp)] pool advance"
+"$BEIDOU" data pool advance || { echo "[$(stamp)] FAIL pool advance"; fail=1; }
 echo "[$(stamp)] status"
 "$BEIDOU" data status || true
 #

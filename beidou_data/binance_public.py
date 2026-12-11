@@ -93,8 +93,18 @@ class PublicClient:
     _page_limit = MAX_KLINE_LIMIT
 
     def __init__(
-        self, base_url: str = DEFAULT_BASE_URL, timeout: float = 20.0, max_retries: int = 5, *, trust_env: bool = True
+        self,
+        base_url: str = DEFAULT_BASE_URL,
+        timeout: float = 20.0,
+        max_retries: int = 5,
+        *,
+        trust_env: bool = True,
+        page_limit: int | None = None,
     ) -> None:
+        if page_limit is not None:
+            if page_limit < 2:
+                raise ValueError("a kline range page must hold at least two rows")
+            self._page_limit = min(self._page_limit, page_limit)
         self.base_url = base_url.rstrip("/")
         self._client = httpx.Client(
             base_url=self.base_url, timeout=timeout, trust_env=trust_env, headers={"User-Agent": "beidou-v5"}
@@ -178,7 +188,7 @@ class PublicClient:
     def klines_range(
         self, symbol: str, interval: str, start_ms: int, end_ms: int, pause_seconds: float = 0.1
     ) -> pd.DataFrame:
-        """Page through ``[start_ms, end_ms]`` in 1500-bar pages."""
+        """Page through ``[start_ms, end_ms]`` using the configured request size."""
         pages: list[pd.DataFrame] = []
         cursor = int(start_ms)
         while cursor <= end_ms:

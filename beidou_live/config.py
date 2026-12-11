@@ -358,7 +358,12 @@ def registry_evidence_problems(registry: Registry, profile: dict[str, Any] | Non
 
 
 def registry_dataset_problems(
-    registry: Registry, data_root: str | Path = ".beidou/data", interval: str = "1h"
+    registry: Registry,
+    data_root: str | Path = ".beidou/data",
+    interval: str = "1h",
+    *,
+    membership_path: Path | None = None,
+    legacy_membership_path: Path | None = None,
 ) -> ManifestCheck:
     """D-041: check each enabled strategy's cited dataset manifest against the data on disk.
 
@@ -369,7 +374,9 @@ def registry_dataset_problems(
     A missing or unreadable report is left alone - ``registry_evidence_problems`` already reports it,
     and one fault should be named once.
     """
-    current = build_manifest(data_root, interval)
+    current = build_manifest(
+        data_root, interval, membership_path=membership_path, legacy_membership_path=legacy_membership_path
+    )
     blocking: list[str] = []
     advisory: list[str] = []
     for entry in registry.enabled:
@@ -382,6 +389,19 @@ def registry_dataset_problems(
             continue
         recorded = payload.get("dataset") if isinstance(payload, dict) else None
         mode = payload.get("universe_mode") if isinstance(payload, dict) else None
+        date_range = payload.get("range") if isinstance(payload, dict) else None
+        if isinstance(date_range, list) and len(date_range) == 2:
+            evidence_end = date_range[1]
+        else:
+            evidence_end = date_range.get("end") if isinstance(date_range, dict) else None
+        if (
+            mode == "pit"
+            and isinstance(recorded, dict)
+            and recorded.get("membership_sha256") is not None
+            and not isinstance(evidence_end, str)
+        ):
+            blocking.append(f"{entry.id}: PIT evidence is missing its UTC range end")
+            continue
         check = manifest_check(
             recorded if isinstance(recorded, dict) else None,
             current,
@@ -389,6 +409,7 @@ def registry_dataset_problems(
             # exempt from the universe field.  Read here rather than inside `manifest_check` because
             # this is the only caller that holds the whole report payload.
             universe_mode=mode if isinstance(mode, str) else None,
+            evidence_end=evidence_end if isinstance(evidence_end, str) else None,
         )
         blocking.extend(f"{entry.id}: {message}" for message in check.blocking)
         advisory.extend(f"{entry.id}: {message}" for message in check.advisory)

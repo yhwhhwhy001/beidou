@@ -8,23 +8,24 @@ description.  Nothing was wrong with either the table or the comment on its own 
 anything that would notice they had stopped agreeing.
 
 Deliberately cheap.  It reads sizes, row counts and boundary timestamps from the parquet footers and the
-small JSON files; it does not hash bar contents, because a manifest nobody runs is worth nothing and
-hashing a 435 KB membership table plus 879 symbol files on every report would make it optional in
-practice.  That is a stated limit, not an oversight: this detects *replacement and drift*, not silent
-in-place corruption of individual bars.
+small JSON files; it does not hash bar contents. Dated membership is small enough to fingerprint by content, so adding
+future dates can be distinguished from changing the dates or members that evidence used.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import os
 from collections.abc import Collection
 from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
 
+from beidou_data.membership_lineage import LEGACY_MEMBERSHIP_FILE, membership_content, membership_dates
 from beidou_data.store import FundingStore, KlineStore
 
 MANIFEST_FIELDS = ("membership", "universe", "klines", "funding")
@@ -32,7 +33,7 @@ MANIFEST_FIELDS = ("membership", "universe", "klines", "funding")
 BLOCKING_FIELDS = ("membership", "universe")
 """The fields whose movement can change what the data *means* rather than how much of it there is.
 
-``membership`` blocks unconditionally: it is the point-in-time table validation actually runs on, and a
+``membership`` blocks unless the evidence window and every recorded member set are preserved. A
 rebuild at another cadence (P12) makes a cited result a statement about a different book.  ``universe``
 blocks conditionally - see :func:`_universe_drift_blocks`.  ``klines`` and ``funding`` never block,
 because the daily sync appends bars to both; refusing on that would refuse every start after a sync and
@@ -56,17 +57,17 @@ _BLIND_FUNDING: dict[str, Any] = {"symbols": 0, "bytes": 0, "fingerprint": _dige
 """What a v1 manifest recorded for funding no matter what was on disk."""
 
 
-def _file_fact(path: Path) -> dict[str, Any] | None:
-    """Size only.  Modification time is deliberately excluded: a rewrite that produces identical data is
-    not drift, and a digest that moved every time a job re-ran would be ignored within a week."""
-    return {"bytes": path.stat().st_size} if path.exists() else None
+def _read_membership(path: Path) -> tuple[pd.DataFrame | None, int]:
+    try:
+        with path.open("rb") as source:
+            return pd.read_parquet(source), os.fstat(source.fileno()).st_size
+    except FileNotFoundError:
+        return None, 0
 
 
-def _membership_fact(root: Path) -> dict[str, Any] | None:
-    path = root / "membership.parquet"
-    if not path.exists():
+def _membership_fact(table: pd.DataFrame | None, size: int) -> dict[str, Any] | None:
+    if table is None:
         return None
-    table = pd.read_parquet(path)
     index = pd.DatetimeIndex(table.index)
     members = table.astype(bool)
     return {
@@ -80,7 +81,7 @@ def _membership_fact(root: Path) -> dict[str, Any] | None:
         "median_gap_hours": (
             round(float(pd.Series(index).diff().dt.total_seconds().median() / 3600.0), 3) if len(index) > 1 else None
         ),
-        "file": _file_fact(path),
+        "file": {"bytes": size},
     }
 
 
@@ -110,6 +111,9 @@ class DatasetManifest:
     universe: dict[str, Any] | None
     klines: dict[str, Any] | None
     funding: dict[str, Any] | None
+    membership_sha256: str | None = None
+    membership_table: pd.DataFrame | None = dataclass_field(default=None, repr=False, compare=False)
+    legacy_membership_path: Path | None = dataclass_field(default=None, repr=False, compare=False)
 
     @property
     def digest(self) -> str:
@@ -122,6 +126,7 @@ class DatasetManifest:
             "root": self.root,
             "interval": self.interval,
             "digest": self.digest,
+            "membership_sha256": self.membership_sha256,
             **{field: getattr(self, field) for field in MANIFEST_FIELDS},
         }
 
@@ -149,7 +154,13 @@ class DatasetManifest:
         return out
 
 
-def build_manifest(root: str | Path, interval: str = "1h") -> DatasetManifest:
+def build_manifest(
+    root: str | Path,
+    interval: str = "1h",
+    *,
+    membership_path: Path | None = None,
+    legacy_membership_path: Path | None = None,
+) -> DatasetManifest:
     """Read the cheap facts about a data root."""
     base = Path(root)
     universe_path = base / "universe.json"
@@ -163,11 +174,15 @@ def build_manifest(root: str | Path, interval: str = "1h") -> DatasetManifest:
             "source": payload.get("source"),
             "selected_at_ms": payload.get("selected_at_ms"),
         }
+    table, size = _read_membership(membership_path or base / "membership.parquet")
     klines, funding = KlineStore(base), FundingStore(base)
     return DatasetManifest(
         root=str(base),
         interval=interval,
-        membership=_membership_fact(base),
+        membership=_membership_fact(table, size),
+        membership_sha256=membership_content(table) if table is not None else None,
+        membership_table=table,
+        legacy_membership_path=legacy_membership_path or base / LEGACY_MEMBERSHIP_FILE,
         universe=universe,
         klines=_store_fact(klines.directory, {s: klines.path(s, interval) for s in klines.symbols(interval)}),
         funding=_store_fact(funding.directory, {s: funding.path(s) for s in funding.symbols()}),
@@ -247,8 +262,63 @@ def _unrecorded_fields(recorded: dict[str, Any]) -> tuple[str, ...]:
     return ("funding",) if recorded.get("funding") == _BLIND_FUNDING else ()
 
 
+def _legacy_membership_checksum(previous: dict[str, Any], current: DatasetManifest) -> str | None:
+    if current.legacy_membership_path is not None:
+        try:
+            legacy, size = _read_membership(current.legacy_membership_path)
+            if legacy is not None and _membership_fact(legacy, size) == previous:
+                return membership_content(legacy)
+        except (ValueError, OSError):
+            return None
+    return None
+
+
+def _verified_membership_append(recorded: dict[str, Any], current: DatasetManifest, evidence_end: str | None) -> bool:
+    previous = recorded.get("membership")
+    table = current.membership_table
+    if not isinstance(previous, dict) or table is None or evidence_end is None:
+        return False
+    try:
+        end = pd.to_datetime(evidence_end, utc=True)
+        last = pd.to_datetime(previous["last"], utc=True)
+        dates = membership_dates(table)
+        prefix = dates <= last
+        if not prefix.any() or prefix.all() or int(prefix.sum()) != previous["refreshes"]:
+            return False
+        appended = dates[~prefix]
+        if pd.isna(end) or dates[prefix][-1] != last or end >= appended[0]:
+            return False
+        if not appended.equals(pd.date_range(last + pd.Timedelta(days=1), dates[-1], freq="D")):
+            return False
+        checksum = recorded.get("membership_sha256")
+        if checksum is None:
+            checksum = _legacy_membership_checksum(previous, current)
+        return isinstance(checksum, str) and membership_content(table.loc[prefix]) == checksum
+    except (KeyError, TypeError, ValueError, OSError, OverflowError):
+        return False
+
+
+def _uncovered_pit_evidence(recorded: dict[str, Any], end: str | None) -> bool:
+    """Only content-addressed reports require fresh coverage at selection time."""
+    if recorded.get("membership_sha256") is None:
+        return False
+    membership = recorded.get("membership")
+    if not isinstance(membership, dict) or not isinstance(membership.get("last"), str) or end is None:
+        return True
+    try:
+        last = pd.to_datetime(membership["last"], utc=True)
+        end_at = pd.to_datetime(end, utc=True)
+        return bool(pd.isna(last) or pd.isna(end_at) or end_at >= last + pd.Timedelta(days=1))
+    except (TypeError, ValueError, OverflowError):
+        return True
+
+
 def manifest_check(
-    recorded: dict[str, Any] | None, current: DatasetManifest, *, universe_mode: str | None = None
+    recorded: dict[str, Any] | None,
+    current: DatasetManifest,
+    *,
+    universe_mode: str | None = None,
+    evidence_end: str | None = None,
 ) -> ManifestCheck:
     """Compare a report's recorded manifest against the data on disk, split by severity.
 
@@ -257,8 +327,15 @@ def manifest_check(
     """
     if not recorded:
         return ManifestCheck([], ["no dataset manifest recorded: this result's data provenance cannot be checked"])
+    if universe_mode == "pit" and evidence_end is not None and _uncovered_pit_evidence(recorded, evidence_end):
+        return ManifestCheck(["PIT evidence includes bars after its last covered UTC membership date"], [])
     unrecorded = _unrecorded_fields(recorded)
-    if not unrecorded and recorded.get("digest") == current.digest:
+    checksum = recorded.get("membership_sha256")
+    old_membership = recorded.get("membership")
+    if checksum is None and isinstance(old_membership, dict) and old_membership == current.membership:
+        checksum = _legacy_membership_checksum(old_membership, current)
+    content_changed = checksum is not None and checksum != current.membership_sha256
+    if not unrecorded and not content_changed and recorded.get("digest") == current.digest:
         return ManifestCheck([], [])
     previous = DatasetManifest(
         root=str(recorded.get("root", "")),
@@ -275,7 +352,16 @@ def manifest_check(
         blocks = (*blocks, "universe")
     advises = tuple(field for field in MANIFEST_FIELDS if field not in blocks)
 
-    meaning_moved = previous.differences(current, skip=(*advises, *unrecorded))
+    safe_append = (
+        previous.membership != current.membership
+        and universe_mode == "pit"
+        and _verified_membership_append(recorded, current, evidence_end)
+    )
+    ignored = (*advises, *unrecorded, "membership") if safe_append else (*advises, *unrecorded)
+    meaning_moved = previous.differences(current, skip=ignored)
+    if content_changed and not safe_append and previous.membership == current.membership:
+        meaning_moved.append("membership content fingerprint changed")
+
     extent_moved = previous.differences(current, skip=(*blocks, *unrecorded))
 
     blocking = [f"dataset changed since this result was produced: {', '.join(meaning_moved)}"] if meaning_moved else []
@@ -284,6 +370,11 @@ def manifest_check(
         if extent_moved
         else []
     )
+    if safe_append:
+        if recorded.get("membership_sha256") is None:
+            advisory.append("membership gained later UTC dates; verified against the pinned legacy archive and range")
+        else:
+            advisory.append("membership gained later UTC dates; cited membership and evidence window verified")
     version = recorded.get("version", 1)
     advisory.extend(
         f"{field} provenance was never recorded: manifest v{version} could not read the {field} store, "

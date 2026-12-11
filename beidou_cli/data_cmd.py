@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import re
+import shutil
+import tempfile
 import time
 from collections.abc import Mapping
 from dataclasses import replace
@@ -14,18 +18,26 @@ from typing import Any
 import click
 import pandas as pd
 
+from beidou_alpha.registry import parse_registry
 from beidou_cli import data
 from beidou_cli.research_panel import _membership_table
 from beidou_cli.research_pool_gate import gated_membership, write_gated
 from beidou_data.alignment import verify_spot_contract, write_spot_verification
 from beidou_data.archive import ArchiveClient, Month
 from beidou_data.binance_public import AsyncPublicClient, PublicClient
+from beidou_data.membership_lineage import (
+    LEGACY_MEMBERSHIP_FILE,
+    membership_dates,
+    membership_writer,
+    publish_membership,
+)
 from beidou_data.metrics_archive import MetricsArchiveClient, sync_metrics
 from beidou_data.pool import (
     DAILY,
     MEMBERSHIP_ALERT_DAYS,
     MEMBERSHIP_FILE,
     LivePool,
+    advance_membership,
     daily_quote_volume,
     membership_lag,
     membership_summary,
@@ -64,6 +76,7 @@ from beidou_data.store import (
 from beidou_data.sync import sync_funding, sync_klines
 from beidou_data.universe import UniverseConfig, eligible_symbols
 from beidou_live.composition import UNIVERSE_STATE, read_universe, write_universe
+from beidou_live.config import registry_dataset_problems
 from beidou_shared.binance_rules import parse_exchange_info
 from beidou_shared.config import load_yaml
 
@@ -574,7 +587,8 @@ def pool_history(
     config = replace(base, always_include=pins)
     history_start = Month.parse(start or config.history_start)
     store = KlineStore(root)
-    with PublicClient(market_url) as public, ArchiveClient() as archive:
+    table_path = Path(root) / MEMBERSHIP_FILE
+    with membership_writer(Path(root)), PublicClient(market_url) as public, ArchiveClient() as archive:
         now_ms = public.server_time_ms()
         rules = parse_exchange_info(public.exchange_info())
         listed = {symbol for symbol, rule in rules.items() if rule.quote_asset == config.quote_asset}
@@ -606,19 +620,16 @@ def pool_history(
             raise click.ClickException("no daily klines stored; run with --sync")
         volume = volume.loc[pd.Timestamp(history_start.start_ms(), unit="ms", tz="UTC") :]
         membership = point_in_time_membership(volume, config, eligible=eligible, refresh=refresh)
-        table_path = Path(root) / MEMBERSHIP_FILE
         # Atomic since 2026-09-23: the hourly `pool lag --check` reads this file, and an in-place write
         # let it catch half a table.  `index=None` keeps the dates exactly as the plain `to_parquet` did.
-        write_parquet_atomically(membership, table_path, index=None)
         summary = membership_summary(membership)
         summary["coverage"] = {
             "symbols_with_daily_data": int(volume.notna().any(axis=0).sum()),
             "symbol_days": int(volume.notna().sum().sum()),
             "eligible": len(eligible),
         }
-        summary_tmp = Path(root) / "membership.json.tmp"
-        summary_tmp.write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", "utf-8")
-        summary_tmp.replace(Path(root) / "membership.json")
+        write_parquet_atomically(membership, table_path, index=None)
+        _write_membership_summary(Path(root), summary)
         click.echo(
             f"membership: {summary['refreshes']} refreshes {summary['first']} -> {summary['last']}, "
             f"mean size {summary['mean_size']:.1f}, {summary['changes_per_refresh']:.2f} changes/refresh, "
@@ -655,6 +666,302 @@ def pool_history(
                 click.echo(
                     f"[{index}/{len(members)}] {symbol}: rows={member.total_rows} funding={member.funding_rows} {status}"
                 )
+
+
+def _write_membership_summary(root: Path, summary: dict[str, Any]) -> None:
+    temporary = root / "membership.json.tmp"
+    temporary.write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    temporary.replace(root / "membership.json")
+
+
+def _trading_contract_dates(exchange: dict[str, Any], config: UniverseConfig) -> dict[str, pd.Timestamp]:
+    rules = parse_exchange_info(exchange)
+    eligible = _history_eligible(list(rules), rules, config)
+    symbols = {symbol for symbol in eligible if rules[symbol].status == "TRADING"}
+    return {
+        row["symbol"]: pd.Timestamp(int(row["onboardDate"]), unit="ms", tz="UTC").normalize()
+        for row in exchange["symbols"]
+        if row.get("symbol") in symbols
+    }
+
+
+def _pit_contracts_for_days(
+    root: Path,
+    dates: pd.DatetimeIndex,
+    public: PublicClient,
+    config: UniverseConfig,
+    *,
+    observed_at: pd.Timestamp,
+    bootstrap: bool = False,
+) -> dict[pd.Timestamp, dict[str, pd.Timestamp]]:
+    """Pin tomorrow's roster before its effective UTC midnight."""
+    folder = root / "membership-contracts"
+    folder.mkdir(exist_ok=True)
+    observed_day = observed_at.normalize()
+    tomorrow = observed_day + pd.Timedelta(days=1)
+    newest = folder / f"{tomorrow.date()}.json"
+    if not newest.exists():
+        contracts = _trading_contract_dates(public.exchange_info(), config)
+        if not set(config.always_include) <= contracts.keys():
+            raise ValueError("交易所合约清单缺少固定成员")
+        receipt = pd.Timestamp(public.server_time_ms(), unit="ms", tz="UTC")
+        if receipt.normalize() != observed_day:
+            raise ValueError("获取合约清单时跨过 UTC 午夜，请重试")
+        payload = {
+            "observed_at": receipt.isoformat(),
+            "contracts": {symbol: date.isoformat() for symbol, date in contracts.items()},
+        }
+        _write_contract_roster(newest, payload)
+    if bootstrap and len(dates) == 1 and dates[0] == observed_day - pd.Timedelta(days=1):
+        first = json.loads(newest.read_text("utf-8"))
+        for day in (dates[0], observed_day):
+            source = folder / f"{day.date()}.json"
+            if not source.exists():
+                _write_contract_roster(source, {**first, "bootstrap": True})
+                click.echo(f"首次迁移用 {first['observed_at']} 合约清单衔接 {day.date()} UTC")
+    history: dict[pd.Timestamp, dict[str, pd.Timestamp]] = {}
+    for day in dates:
+        source = folder / f"{day.date()}.json"
+        if not source.is_file():
+            raise ValueError(f"{day.date()} UTC 缺少当日合约清单，请在隔离数据上复核补齐")
+        row = json.loads(source.read_text("utf-8"))
+        stamp = pd.to_datetime(row["observed_at"], utc=True)
+        exception = row.get("bootstrap") is True and stamp.normalize() in (day, day + pd.Timedelta(days=1))
+        if pd.isna(stamp) or (stamp.normalize() != day - pd.Timedelta(days=1) and not exception):
+            raise ValueError(f"{day.date()} UTC 合约清单的观测日期无效")
+        if not isinstance(row.get("contracts"), dict) or not row["contracts"]:
+            raise ValueError(f"{day.date()} UTC 合约清单为空或无效")
+        history[day] = {symbol: pd.to_datetime(onboard, utc=True) for symbol, onboard in row["contracts"].items()}
+    return history
+
+
+def _write_contract_roster(path: Path, payload: dict[str, Any]) -> None:
+    pending = path.with_suffix(".tmp")
+    pending.write_text(json.dumps(payload), "utf-8")
+    pending.replace(path)
+
+
+def _sync_pit_daily_volume(
+    contracts: dict[pd.Timestamp, dict[str, pd.Timestamp]],
+    config: UniverseConfig,
+    store: KlineStore,
+    public: PublicClient,
+    now_ms: int,
+) -> pd.DataFrame:
+    lookback = pd.Timedelta(days=max(config.min_age_days, config.volume_lookback_days))
+    windows: dict[str, tuple[pd.Timestamp, pd.Timestamp]] = {}
+    for day, roster in contracts.items():
+        for symbol, onboard in roster.items():
+            first = max(day - lookback, onboard)
+            previous_first = windows[symbol][0] if symbol in windows else first
+            windows[symbol] = (min(first, previous_first), day)
+    for symbol, (first, last) in windows.items():
+        report = sync_daily(
+            symbol,
+            store=store,
+            public=public,
+            archive=None,
+            now_ms=now_ms,
+            listed=True,
+            start_ms=int(first.timestamp() * 1000),
+            through_open_ms=int(last.timestamp() * 1000),
+        )
+        if report.error:
+            raise click.ClickException(f"{symbol} 日线同步失败：{report.error}")
+    return daily_quote_volume(store, store.symbols(DAILY))
+
+
+def _has_pit_member_days(
+    symbol: str, days: pd.DatetimeIndex, config: UniverseConfig, store: KlineStore, funding: FundingStore
+) -> bool:
+    interval = interval_ms(config.interval)
+    day_ms = interval_ms(DAILY)
+    opens_ms = [int(day.timestamp() * 1000) for day in days]
+    if not store.exists(symbol, config.interval):
+        return False
+    prices = store.load(symbol, config.interval, opens_ms[0], opens_ms[-1] + day_ms)
+    opens = set(prices.dropna(subset=["open", "high", "low", "close"])["open_time"])
+    settlements = set(funding.load(symbol).dropna(subset=["funding_rate"])["funding_time"] // day_ms)
+    return all(
+        opens.issuperset(range(day, day + day_ms, interval)) and day // day_ms in settlements for day in opens_ms
+    )
+
+
+def _sync_pit_member_days(
+    previous: pd.DataFrame,
+    proposed: pd.DataFrame,
+    config: UniverseConfig,
+    store: KlineStore,
+    root: Path,
+    public: PublicClient,
+    now_ms: int,
+) -> None:
+    tail = proposed.iloc[len(previous) :]
+    funding = FundingStore(root)
+    with ArchiveClient() as archive:
+        for symbol in sorted(tail.columns[tail.any()]):
+            days = pd.DatetimeIndex(tail.index[tail[symbol]])
+            if _has_pit_member_days(symbol, days, config, store, funding):
+                continue
+            history_day = days[0] - pd.Timedelta(days=config.min_age_days)
+            start = Month.of_ms(int(history_day.timestamp() * 1000))
+            report = sync_klines(
+                symbol,
+                config.interval,
+                history_start=start,
+                store=store,
+                archive=archive,
+                public=public,
+                now_ms=now_ms,
+            )
+            sync_funding(symbol, history_start=start, store=funding, public=public, now_ms=now_ms, report=report)
+            if report.errors or not _has_pit_member_days(symbol, days, config, store, funding):
+                raise click.ClickException(
+                    f"{symbol} 在 {days[0].date()}–{days[-1].date()} UTC 的成员日 K 线或资金费不完整"
+                )
+
+
+def _pit_summary(membership: pd.DataFrame, volume: pd.DataFrame, eligible: int | None) -> dict[str, Any]:
+    return {
+        **membership_summary(membership),
+        "coverage": {
+            "symbols_with_daily_data": int(volume.notna().any().sum()),
+            "symbol_days": int(volume.notna().sum().sum()),
+            "eligible": eligible,
+        },
+    }
+
+
+def _publish_pit_append(
+    root: Path,
+    membership: pd.DataFrame,
+    interval: str,
+    registries: tuple[str, ...],
+    *,
+    summary: dict[str, Any],
+    legacy_baseline: Path | None = None,
+) -> None:
+    table_path = root / MEMBERSHIP_FILE
+    legacy = root / LEGACY_MEMBERSHIP_FILE
+    with tempfile.TemporaryDirectory(prefix=".membership-", dir=root) as staging:
+        stage = Path(staging)
+        candidate = stage / MEMBERSHIP_FILE
+        snapshot = None
+        if not legacy.exists() and legacy_baseline is not None:
+            snapshot = stage / LEGACY_MEMBERSHIP_FILE
+            shutil.copyfile(legacy_baseline, snapshot)
+        write_parquet_atomically(membership, candidate, index=None)
+        _write_membership_summary(stage, summary)
+        for name in registries:
+            registry = parse_registry(load_yaml(name))
+            for entry in registry.enabled:
+                evidence = entry.evidence or {}
+                report = Path(str(evidence.get("report", ""))).read_bytes()
+                if hashlib.sha256(report).hexdigest() != evidence.get("sha256"):
+                    raise ValueError(f"{name} 的 {entry.id} 证据哈希不一致")
+                payload = json.loads(report)
+                dataset = payload.get("dataset") if isinstance(payload, dict) else None
+                facts = dataset.get("membership") if isinstance(dataset, dict) else None
+                if not (
+                    isinstance(dataset, dict)
+                    and re.fullmatch(r"[0-9a-f]{16}", str(dataset.get("digest")))
+                    and isinstance(facts, dict)
+                    and isinstance(facts.get("refreshes"), int)
+                    and facts["refreshes"] > 0
+                ):
+                    raise ValueError(f"{name} 的 {entry.id} 缺少可核对的成员表数据清单")
+            checks = registry_dataset_problems(
+                registry, root, interval, membership_path=candidate, legacy_membership_path=snapshot or legacy
+            )
+            if checks.blocking:
+                raise click.ClickException(f"{name} 的现有策略证据会被阻断：{'; '.join(checks.blocking)}")
+        publish_membership(candidate, table_path, snapshot, legacy)
+        try:
+            (stage / "membership.json").replace(root / "membership.json")
+        except OSError as exc:
+            raise click.ClickException("成员表已追加，摘要写入失败；复跑可修复摘要") from exc
+
+
+def _repair_pit_summary(root: Path, table: pd.DataFrame, store: KlineStore) -> None:
+    try:
+        current = json.loads((root / "membership.json").read_text("utf-8"))
+    except (ValueError, FileNotFoundError):
+        current = {}
+    if not isinstance(current, dict):
+        current = {}
+    if current.get("last") == str(table.index[-1]) and "coverage" in current:
+        return
+    volume = daily_quote_volume(store, store.symbols(DAILY))
+    last = pd.Timestamp(table.index[-1])
+    folder = root / "membership-contracts"
+    roster_path = folder / f"{last.date()}.json"
+    payload = json.loads(roster_path.read_text("utf-8")) if roster_path.is_file() else {}
+    roster = payload.get("contracts") if isinstance(payload, dict) else None
+    _write_membership_summary(root, _pit_summary(table, volume, len(roster) if isinstance(roster, dict) else None))
+
+
+@data_pool.command("advance")
+@click.option(
+    "--legacy-baseline",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    help="Independently archived membership file for the first migration of legacy evidence",
+)
+@click.option("--universe", "universe_path", default="config/universe.yaml", show_default=True)
+@click.option("--root", default=".beidou/data", show_default=True)
+@click.option("--market-url", default="https://fapi.binance.com", show_default=True)
+@click.option(
+    "--registry",
+    "registries",
+    multiple=True,
+    show_default=True,
+    default=(
+        "config/alpha_registry.yaml",
+        "config/alpha_registry.candidate.yaml",
+        "config/alpha_registry.mainnet.yaml",
+    ),
+)
+def pool_advance(
+    universe_path: str, root: str, market_url: str, registries: tuple[str, ...], legacy_baseline: Path | None
+) -> None:
+    """Append closed UTC days to research membership after checking every cited evidence window."""
+    base = Path(root)
+    config = UniverseConfig.from_mapping(load_yaml(universe_path))
+    store = KlineStore(root)
+    try:
+        with membership_writer(base), PublicClient(market_url, page_limit=99) as public:
+            existing = pd.read_parquet(base / MEMBERSHIP_FILE)
+            last = membership_dates(existing)[-1]
+            now_ms = public.server_time_ms()
+            observed_at = pd.Timestamp(now_ms, unit="ms", tz="UTC")
+            through = observed_at.normalize() - pd.Timedelta(days=1)
+            if last == through:
+                _pit_contracts_for_days(base, pd.DatetimeIndex([]), public, config, observed_at=observed_at)
+                _repair_pit_summary(base, existing, store)
+                click.echo(f"membership already current through {through.date()} UTC")
+                return
+            if last > through:
+                raise ValueError("membership is ahead of the last closed UTC day")
+            dates = pd.date_range(last + pd.Timedelta(days=1), through, freq="D")
+            contracts = _pit_contracts_for_days(
+                base,
+                dates,
+                public,
+                config,
+                observed_at=observed_at,
+                bootstrap=legacy_baseline is not None and not (base / LEGACY_MEMBERSHIP_FILE).exists(),
+            )
+            volume = _sync_pit_daily_volume(contracts, config, store, public, now_ms)
+            proposed = existing
+            for day, roster in contracts.items():
+                proposed = advance_membership(proposed, volume, config, through=day, listed_from=roster)
+            _sync_pit_member_days(existing, proposed, config, store, base, public, now_ms)
+            summary = _pit_summary(proposed, volume, len(contracts[through]))
+            _publish_pit_append(
+                base, proposed, config.interval, registries, summary=summary, legacy_baseline=legacy_baseline
+            )
+            click.echo(f"membership appended {len(proposed) - len(existing)} UTC day(s) through {through.date()}")
+    except (OSError, KeyError, ValueError) as exc:
+        raise click.ClickException(f"时点成员表追加失败：{exc}") from exc
 
 
 # Every reason whose fix is a rebuild carries this, or the alert talks the operator into 2026-09-18
@@ -726,7 +1033,7 @@ def pool_gate(profile: str, universe_path: str, root: str, market_url: str, alwa
 @click.option("--alert-days", default=MEMBERSHIP_ALERT_DAYS, show_default=True, help="days of lag that alert")
 @click.option("--check", is_flag=True, help="exit non-zero unless the table is readable, daily and under the line")
 def pool_lag(root: str, day: str | None, alert_days: int, check: bool) -> None:
-    """How many days the point-in-time table trails today (G10: it is rebuilt by hand, never on a schedule).
+    """How many UTC days the point-in-time table trails today.
 
     One line either way, so the hourly check can paste it.  Why 14 days, and why the base is the
     calendar rather than the archive, is written at ``MEMBERSHIP_ALERT_DAYS``.
@@ -738,4 +1045,4 @@ def pool_lag(root: str, day: str | None, alert_days: int, check: bool) -> None:
     click.echo(line)
 
 
-__all__ = ["data_repair", "data_status", "data_sync", "pool_history", "pool_lag", "pool_refresh"]
+__all__ = ["data_repair", "data_status", "data_sync", "pool_advance", "pool_history", "pool_lag", "pool_refresh"]

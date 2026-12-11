@@ -19,6 +19,7 @@ import pandas as pd
 
 from beidou_data.archive import ArchiveClient, Month, month_range
 from beidou_data.binance_public import AsyncPublicClient, PublicClient, drop_unclosed
+from beidou_data.membership_lineage import membership_dates
 from beidou_data.store import KlineStore
 from beidou_data.universe import UniverseConfig, eligible_symbols, rank_with_hysteresis
 from beidou_shared.types import InstrumentRules
@@ -49,16 +50,28 @@ def sync_daily(
     start_ms: int,
     listed: bool,
     max_age_days: int = 2,
+    through_open_ms: int | None = None,
 ) -> DailySyncReport:
     """Daily klines: REST for symbols the venue still lists, monthly archives for delisted ones."""
     report = DailySyncReport(symbol)
     last = store.last_open_time(symbol, DAILY) if store.exists(symbol, DAILY) else None
-    if last is not None and last >= now_ms - max_age_days * DAY_MS:
+    fetch_from = (last + 1) if last is not None else start_ms
+    if through_open_ms is not None:
+        cached = set(store.load(symbol, DAILY, start_ms)["open_time"]) if last is not None else set()
+        missing = next((day for day in range(start_ms, through_open_ms + 1, DAY_MS) if day not in cached), None)
+        if missing is None:
+            report.rows = store.count(symbol, DAILY)
+            return report
+        fetch_from = missing
+    elif last is not None and last >= now_ms - max_age_days * DAY_MS:
         report.rows = store.count(symbol, DAILY)
         return report
     try:
         if listed:
-            frame = drop_unclosed(public.klines_range(symbol, DAILY, (last + 1) if last else start_ms, now_ms), now_ms)
+            frame = drop_unclosed(public.klines_range(symbol, DAILY, fetch_from, now_ms), now_ms)
+            if through_open_ms is not None and not frame.empty:
+                new_days = ~frame["open_time"].isin(cached) & (frame["open_time"] <= through_open_ms)
+                frame = frame.loc[new_days]
             report.source = "rest"
         else:
             if archive is None:
@@ -102,6 +115,7 @@ def point_in_time_membership(
     refresh: str = "MS",
     start: str | pd.Timestamp | None = None,
     gate: Callable[[pd.Timestamp, list[str]], Collection[str]] | None = None,
+    initial_members: Iterable[str] = (),
 ) -> pd.DataFrame:
     """Boolean frame (refresh date x symbol): members chosen at each refresh from data strictly before it.
 
@@ -118,14 +132,14 @@ def point_in_time_membership(
     if quote_volume.empty:
         raise ValueError("no daily quote volume supplied")
     days = pd.DatetimeIndex(quote_volume.index)
-    first = pd.Timestamp(start, tz="UTC") if start is not None else days[0] + pd.Timedelta(days=config.min_age_days)
+    first = pd.to_datetime(start, utc=True) if start is not None else days[0] + pd.Timedelta(days=config.min_age_days)
     dates = pd.date_range(first.normalize(), days[-1], freq=refresh, tz="UTC")
     if len(dates) == 0 or dates[0] > first:
         dates = pd.DatetimeIndex([first.normalize(), *dates]) if len(dates) else pd.DatetimeIndex([first.normalize()])
     universe = list(quote_volume.columns)
     eligible_set = set(universe if eligible is None else eligible)
     rows: list[list[bool]] = []
-    previous: list[str] = []
+    previous = list(initial_members)
     observed = quote_volume.notna().cumsum()
     for date in dates:
         before = quote_volume.loc[: date - pd.Timedelta(nanoseconds=1)]
@@ -149,6 +163,47 @@ def point_in_time_membership(
         chosen = set(members)
         rows.append([s in chosen for s in universe])
     return pd.DataFrame(rows, index=dates, columns=universe, dtype=bool)
+
+
+def advance_membership(
+    existing: pd.DataFrame,
+    volume: pd.DataFrame,
+    config: UniverseConfig,
+    *,
+    through: pd.Timestamp,
+    listed_from: Mapping[str, pd.Timestamp],
+) -> pd.DataFrame:
+    """Extend the existing selection using only closed UTC days, with no rewriting of earlier rows."""
+    dates = membership_dates(existing)
+    last = dates[-1]
+    if not dates.equals(pd.date_range(dates[0], last, freq="D")):
+        raise ValueError("existing membership is not a contiguous daily table")
+    if through < last:
+        raise ValueError("membership is ahead of the last closed UTC day")
+    if through == last:
+        return existing
+    if through != last + pd.Timedelta(days=1):
+        raise ValueError("one contract roster can only append its own UTC day")
+    if volume.empty or not set(config.always_include) <= listed_from.keys():
+        raise ValueError("daily data or a pinned contract is unavailable")
+    first = last + pd.Timedelta(days=1)
+    lookback = max(config.min_age_days, config.volume_lookback_days)
+    required_days = pd.date_range(first - pd.Timedelta(days=lookback), through, freq="D")
+    bars = volume.reindex(index=required_days, columns=sorted(listed_from))
+    missing: list[str] = []
+    for symbol, onboard in listed_from.items():
+        active = required_days >= onboard
+        series = bars.loc[active, symbol]
+        if series.isna().any() or (series < 0).any() or (series == float("inf")).any():
+            missing.append(symbol)
+        bars.loc[~active, symbol] = float("nan")
+    if missing:
+        raise ValueError(f"incomplete daily volume for {len(missing)} contracts: {', '.join(sorted(missing)[:12])}")
+    previous = existing.columns[existing.iloc[-1].astype(bool)]
+    tail = point_in_time_membership(bars, config, refresh="D", start=first, initial_members=previous)
+    columns = existing.columns.union(tail.columns, sort=False)
+    history = existing.set_axis(dates).reindex(columns=columns, fill_value=False)
+    return pd.concat([history, tail.reindex(columns=columns, fill_value=False)])
 
 
 def membership_at_bars(membership: pd.DataFrame, bar_index: pd.DatetimeIndex) -> pd.DataFrame:
