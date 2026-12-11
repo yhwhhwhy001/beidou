@@ -398,8 +398,8 @@ strategies:
     #   * 上一份：`tsmom-validation-20261001T145450Z.json`，sha256 `acdbb594…`。
     # 构造没变：`evidence` 块既不进 `registry_digest`，也不进构造指纹。
     evidence:
-      report: reports/research/tsmom-validation-20261117T052750Z.json
-      sha256: f7f2117e157b2c24aa629f57c9137badb069de750ce282d4500217b76018154f
+      report: reports/research/tsmom-validation-20261210T152936Z.json
+      sha256: 10e6d725b0633288ec6e3db16ad006c511cce2b9633ba8c85e5cf74b76a5af6b
       verdict: WEAK_PASS
     # 2026-09-09，操作者裁定「主账本必须要有止损」。在此之前主账本**连算都没算**：
     # `probes_from_registry` 无条件排除 main（无注释、无测试），于是承载全部 fraction 的那本书，
