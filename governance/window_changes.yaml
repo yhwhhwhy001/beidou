@@ -13,6 +13,24 @@
 # `beidou governance window` 是它的读者。它**不应用任何东西**——应用是一次 `governance apply` 事务。
 
 entries:
+  - id: tsmom-main-probe-review-20261211
+    subject: Demo 主账本 tsmom 到期复核与 10 月 23 日止损事件裁定
+    queued: 2026-12-11
+    earliest_window: '2026-12-18T02:33:30+00:00'
+    change: >-
+      记录操作者对复核和处置的确认。10 月 23 日 11:00 首次越线记作一次主账本止损事件，12:00 和 14:00
+      保留为同一主账本的后续告警。按 §3 单事件离线验证，治理方向为 `main -> probe`，探针止损计数不增加。
+      窗口到期后复核事件归属、生效配置和证据窗口，再决定是否提交治理状态及后续主账本安排。现行告警阈值为 −5.1%。
+    measured: >-
+      2026-12-11 按 D-019 口径在 PIT 面板重测，50,616 个滚动窗口的 2.28% 分位为 −5.114%，取至 0.1% 得 −5.1%。
+      Demo 10 月 23 日三次越线均来自同一主账本与 registry。`governance advance --dry-run` 预演把第二次越线算作探针止损，
+      运行记录没有经历相应的探针部署。复核证据见 `docs/analysis/2026-12-11-tsmom-observation-review.md`。
+    why_it_waits: >-
+      从 2026-10-19T02:33:30Z 载入时起的 60 天冻结尚未到期。仅更新 `accepted_on` 也会改变 registry 摘要。
+      全历史预演仍会误将后续告警计作探针止损，须在归属得到正确处理后重新预演再提交。
+    cost: >-
+      更新复核日期会影响 registry 绑定的证据窗口和已实现归因的起算日。生产配置和治理状态须经上述裁定后更新。
+
   - id: probe-stop-caliber
     subject: 探针停损的口径与阈值（flow_short 与 main）
     queued: 2026-09-12
