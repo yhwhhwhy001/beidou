@@ -10,6 +10,7 @@ import json
 import math
 from collections.abc import Mapping
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import click
@@ -25,7 +26,7 @@ from beidou_alpha.backtest import (
     run_backtest,
 )
 from beidou_alpha.hedged import spread_panel
-from beidou_alpha.pit_integrity import pit_coverage
+from beidou_alpha.pit_integrity import apply_terminal_bars, pit_coverage
 from beidou_alpha.registry import StrategyEntry, evidence_construction_digest
 from beidou_alpha.report import render_markdown
 from beidou_alpha.signals import get_signal
@@ -228,6 +229,11 @@ def _neighbourhood_keys(strategy: str, combos: list[dict[str, Any]]) -> tuple[st
     is_flag=True,
     help="Refuse to publish PIT evidence if any member bar is missing, including unverified lifecycle tails.",
 )
+@click.option(
+    "--pit-lifecycle",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    help="JSON containing externally evidenced final bar opens for historical contracts.",
+)
 def research_validate(
     strategy: str,
     params: str,
@@ -261,6 +267,7 @@ def research_validate(
     guards: bool,
     exits: bool,
     require_complete_pit: bool,
+    pit_lifecycle: Path | None,
 ) -> None:
     """Walk-forward + CPCV + DSR/PBO + stability for one strategy; writes the evidence report for the registry."""
     profile_payload = load_yaml(profile)
@@ -310,7 +317,17 @@ def research_validate(
             f"({holdout_months} months); this run sees {holdout['bars_used']} bars"
         )
     membership = _membership(root, universe_mode, panel, min_tenure, profile_payload)
+    lifecycle = None
+    if pit_lifecycle is not None:
+        if membership is None:
+            raise click.ClickException("--pit-lifecycle requires --universe pit")
+        try:
+            membership, lifecycle = apply_terminal_bars(panel, membership, json.loads(pit_lifecycle.read_bytes()))
+        except (OSError, ValueError) as exc:
+            raise click.ClickException(str(exc)) from exc
     coverage = pit_coverage(panel, membership) if membership is not None else None
+    if coverage is not None and lifecycle is not None:
+        coverage["terminal_bars"] = lifecycle
     if require_complete_pit and coverage is None:
         raise click.ClickException("--require-complete-pit requires --universe pit")
     if coverage and not coverage["complete"]:

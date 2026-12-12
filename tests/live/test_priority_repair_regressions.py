@@ -211,3 +211,28 @@ def test_followup_main_stops_do_not_count_as_probe_stops() -> None:
         book, _ = _fold(book, "tsmom", event, True, Policy())
     assert book.candidates["tsmom"].state == State.PROBE
     assert book.consecutive_probe_stops == 0
+
+
+def test_lifecycle_evidence_drops_only_the_verified_terminal_tail() -> None:
+    import pandas as pd
+
+    from beidou_alpha.panel import Panel
+    from beidou_alpha.pit_integrity import apply_terminal_bars, pit_coverage
+
+    index = pd.date_range("2022-05-13T05:00Z", periods=4, freq="h")
+    symbol = "LUNAUSDT"
+    prices = pd.DataFrame({symbol: [0.008, 0.008, None, None]}, index=index)
+    membership = pd.DataFrame(True, index=index, columns=[symbol])
+    panel = Panel("1h", prices, prices, prices, prices, prices)
+    row = {
+        "last_bar_open": index[1].isoformat(),
+        "source": "https://example.com/archive.zip",
+        "sha256": "1" * 64,
+    }
+    adjusted, audit = apply_terminal_bars(panel, membership, {symbol: row})
+    assert adjusted[symbol].to_list() == [True, True, False, False]
+    assert membership[symbol].all()
+    assert audit[symbol]["removed_member_bars"] == 2
+    assert pit_coverage(panel, adjusted)["complete"]
+    with pytest.raises(ValueError, match="stored last bar"):
+        apply_terminal_bars(panel, membership, {symbol: row | {"last_bar_open": index[0].isoformat()}})

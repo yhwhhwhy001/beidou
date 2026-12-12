@@ -73,3 +73,44 @@ def pit_coverage(panel: Panel, membership: pd.DataFrame) -> dict[str, Any]:
         "inputs_sha256": digest.hexdigest(),
         "complete": not gaps,
     }
+
+
+def apply_terminal_bars(
+    panel: Panel, membership: pd.DataFrame, terminals: object
+) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """Mask membership after externally evidenced terminal bars, retaining the original daily roster."""
+    if not isinstance(terminals, dict) or not terminals:
+        raise ValueError("PIT lifecycle evidence must be a non-empty symbol map")
+    members = membership.copy()
+    applied = {}
+    for symbol, entry in sorted(terminals.items()):
+        if symbol not in panel.close or symbol not in members or not isinstance(entry, dict):
+            raise ValueError(f"PIT lifecycle symbol or entry unavailable: {symbol}")
+        source, digest = entry.get("source"), entry.get("sha256")
+        if (
+            not isinstance(source, str)
+            or not source.startswith("https://")
+            or not isinstance(digest, str)
+            or len(digest) != 64
+            or any(c not in "0123456789abcdef" for c in digest)
+        ):
+            raise ValueError(f"PIT lifecycle source and SHA-256 are required for {symbol}")
+        last_open = entry.get("last_bar_open")
+        if not isinstance(last_open, str):
+            raise ValueError(f"PIT lifecycle terminal bar is required for {symbol}")
+        stamp = pd.Timestamp(last_open)
+        if stamp.tzinfo is None:
+            raise ValueError(f"PIT lifecycle terminal bar must include a timezone for {symbol}")
+        observed = panel.close[symbol].last_valid_index()
+        if stamp != observed:
+            raise ValueError(f"PIT lifecycle terminal bar for {symbol} does not match the stored last bar")
+        after = members.index > stamp
+        count = int(members.loc[after, symbol].sum())
+        members.loc[after, symbol] = False
+        applied[symbol] = {
+            "last_bar_open": stamp.tz_convert("UTC").isoformat(),
+            "source": source,
+            "sha256": digest,
+            "removed_member_bars": count,
+        }
+    return members, applied
