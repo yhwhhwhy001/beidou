@@ -130,7 +130,16 @@ EXPECTED_FIELDS = {
     "throttle": {"enabled", "start", "stop", "floor"},
     # v11, `by_vol` (2026-09-27): its three knobs.  Arrived with the mode switched on, so like v9 there
     # is no alias - `test_by_vol_moved_only_the_leverage_block` below shows what did and did not move.
-    "leverage": {"mode", "margin_cap", "max_leverage", "margin_buffer", "sigma_ref", "tiers", "hysteresis"},
+    "leverage": {
+        "mode",
+        "margin_cap",
+        "max_leverage",
+        "margin_buffer",
+        "sigma_ref",
+        "tiers",
+        "hysteresis",
+        "daily_changes",
+    },
 }
 
 
@@ -201,6 +210,9 @@ SHIPPED_USDT_CAP = "e32f3856ac1e359295272aee491bd1def4bdefbf111aaaaa40936dd8df82
 #: The book changes - one sleeve fewer - so there is no alias, and M-010's window restarts with it.
 SHIPPED_FLOW_RETIRED = "0a82ff40868dab5a249627154e06cd2ddc97f582d14b9cc1357ce1adda4e29a7"
 
+#: v13 changes Demo execution. The new construction starts a separate observation window.
+SHIPPED_DAILY_TIERS = "79d4e9ba7ddd9088ec969a488c12b1b22a1a43ce8aca04951b99c6cc41e67a95"
+
 #: What `strategy_weights` held from 2026-09-03 until flow's retirement: tsmom at 1.0 and flow at its book's 1/3.
 #: The historical rebuilds below put it back, because they reproduce books in which flow was running.
 FLOW_WEIGHT = {"flow": 0.333333}
@@ -233,6 +245,7 @@ def test_the_shipped_construction_is_the_new_book_and_says_so() -> None:
     `SHIPPED_D3`, not to `FROZEN`.  `by_vol` is the one after that: `SHIPPED_BY_VOL`, resolving to itself and to
     none of the three before it.  2026-09-28: the gross cap on the USDT balance is the next, `SHIPPED_USDT_CAP`.
     2026-10-03: flow's retirement, `SHIPPED_FLOW_RETIRED`.
+    2026-12-12: Demo's bounded tier changes, `SHIPPED_DAILY_TIERS`.
     Asserting the inequality rather than deleting the test is what keeps a future alias - which would quietly
     re-declare two books to be one - from passing unnoticed.
     """
@@ -240,14 +253,49 @@ def test_the_shipped_construction_is_the_new_book_and_says_so() -> None:
     from tests.live.helpers_construction import live_config_for_profile
 
     digest = construction_fingerprint(live_config_for_profile())["digest"]
-    assert digest == SHIPPED_FLOW_RETIRED, digest
-    assert canonical_construction(digest) == digest, "flow 退役是一次构造变更，不能声明成旧账的别名"
-    assert canonical_construction(digest) not in (SHIPPED_USDT_CAP, SHIPPED_BY_VOL, SHIPPED_K0175, SHIPPED_D3, FROZEN)
+    assert digest == SHIPPED_DAILY_TIERS, digest
+    assert canonical_construction(digest) == digest
+    assert canonical_construction(digest) not in (
+        SHIPPED_FLOW_RETIRED,
+        SHIPPED_USDT_CAP,
+        SHIPPED_BY_VOL,
+        SHIPPED_K0175,
+        SHIPPED_D3,
+        FROZEN,
+    )
+    assert canonical_construction(SHIPPED_FLOW_RETIRED) == SHIPPED_FLOW_RETIRED
     assert canonical_construction(SHIPPED_USDT_CAP) == SHIPPED_USDT_CAP, "gross 上限改按可动用 USDT 是一次构造变更"
     assert canonical_construction(SHIPPED_BY_VOL) == SHIPPED_BY_VOL, "交易所分档是一次构造变更，不能声明成旧账的别名"
     assert canonical_construction(SHIPPED_K0175) == SHIPPED_K0175, (
         "k 0.60 -> 0.175 是真的构造变更，不能声明成旧账的别名"
     )
+
+
+def _before_daily_tiers() -> dict:
+    """Rebuild the old payload from the current profile for every historical comparison."""
+    from beidou_live.engine import construction_fingerprint
+    from tests.live.helpers_construction import live_config_for_profile
+
+    out = construction_fingerprint(live_config_for_profile())
+    assert out["payload_version"] == 13
+    assert out["leverage"].pop("daily_changes") == 5
+    assert out["leverage"]["hysteresis"] == 24
+    out["leverage"]["hysteresis"] = 168
+    return {key: value for key, value in out.items() if key not in ("digest", "payload_version")}
+
+
+def test_daily_tiers_only_change_demo_leverage_and_legacy_settings_reproduce_the_old_book() -> None:
+    import hashlib
+    import json
+    from dataclasses import replace
+
+    from beidou_live.engine import construction_fingerprint
+    from tests.live.helpers_construction import live_config_for_profile
+
+    rebuilt = hashlib.sha256(json.dumps(_before_daily_tiers(), sort_keys=True, default=str).encode()).hexdigest()
+    assert rebuilt == SHIPPED_FLOW_RETIRED
+    old = replace(live_config_for_profile(), leverage_daily_changes=0, leverage_hysteresis=168)
+    assert construction_fingerprint(old)["digest"] == SHIPPED_FLOW_RETIRED
 
 
 def test_by_vol_moved_only_the_leverage_block() -> None:
@@ -259,11 +307,8 @@ def test_by_vol_moved_only_the_leverage_block() -> None:
     import hashlib
     import json
 
-    from beidou_live.engine import construction_fingerprint
-    from tests.live.helpers_construction import live_config_for_profile
-
-    out = construction_fingerprint(live_config_for_profile())
-    payload = {key: value for key, value in out.items() if key not in ("digest", "payload_version")}
+    payload = _before_daily_tiers()
+    assert payload["leverage"]["mode"] == "by_vol"
     leverage = {
         key: value for key, value in payload["leverage"].items() if key not in ("sigma_ref", "tiers", "hysteresis")
     }
@@ -273,7 +318,6 @@ def test_by_vol_moved_only_the_leverage_block() -> None:
     # And flow goes back in: #163's book still ran it (retired 2026-10-03).
     payload["strategy_weights"] = dict(sorted({**payload["strategy_weights"], **FLOW_WEIGHT}.items()))
     rebuilt = hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode("utf-8")).hexdigest()
-    assert out["payload_version"] == 12 and out["leverage"]["mode"] == "by_vol"
     assert rebuilt == SHIPPED_K0175, "`by_vol` 只该动杠杆那一块；拿掉三个新键、改回 auto 应当逐字节复现 #163 的构造"
 
 
@@ -285,11 +329,7 @@ def test_the_usdt_cap_moved_only_the_guards_block() -> None:
     import hashlib
     import json
 
-    from beidou_live.engine import construction_fingerprint
-    from tests.live.helpers_construction import live_config_for_profile
-
-    out = construction_fingerprint(live_config_for_profile())
-    payload = {key: value for key, value in out.items() if key not in ("digest", "payload_version")}
+    payload = _before_daily_tiers()
     assert payload["guards"].pop("max_gross_denominator") == "usdt_equity"
     # flow goes back in: the by_vol book still ran it (retired 2026-10-03).
     payload["strategy_weights"] = dict(sorted({**payload["strategy_weights"], **FLOW_WEIGHT}.items()))
@@ -305,11 +345,7 @@ def test_retiring_flow_moved_only_the_strategy_weights() -> None:
     import hashlib
     import json
 
-    from beidou_live.engine import construction_fingerprint
-    from tests.live.helpers_construction import live_config_for_profile
-
-    out = construction_fingerprint(live_config_for_profile())
-    payload = {key: value for key, value in out.items() if key not in ("digest", "payload_version")}
+    payload = _before_daily_tiers()
     assert payload["strategy_weights"] == {"tsmom": 1.0}, payload["strategy_weights"]
     payload["strategy_weights"] = dict(sorted({**payload["strategy_weights"], **FLOW_WEIGHT}.items()))
     rebuilt = hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode("utf-8")).hexdigest()

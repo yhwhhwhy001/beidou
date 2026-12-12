@@ -57,6 +57,8 @@ class LiveState:
     leverage_tiered: list[str] = field(default_factory=list)
     leverage_streaks: dict[str, int] = field(default_factory=dict)
     leverage_reasserted_day: str | None = None  # S4: the UTC day every setting was last re-sent
+    leverage_changes_day: str | None = None
+    leverage_changes_used: int = 0
     exit_states: dict[str, dict[str, Any]] = field(default_factory=dict)  # per-symbol exit overlay state (D-012)
     equity_hwm: float | None = None  # high-water mark for the drawdown throttle (D-015)
     universe: list[str] = field(default_factory=list)  # last refreshed universe (D-014)

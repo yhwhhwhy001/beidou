@@ -16,6 +16,7 @@ import json
 from datetime import UTC, datetime
 from pathlib import Path
 
+import pytest
 import yaml
 from click.testing import CliRunner
 
@@ -121,3 +122,67 @@ def test_each_holding_is_printed_with_its_own_leverage_under_the_line(tmp_path: 
     assert "交易所那一栏的 5x 只决定开仓占用多少保证金（名义的 1/5）" in output
     for symbol, vol in VOLS.items():
         assert f"\n  {symbol}：年化波动 {vol:.0%}，真实杠杆 {targets[symbol]:.3f}x，" in output
+
+
+def _tier_cycles(tmp_path: Path, count: int = 24) -> StateStore:
+    store = StateStore(tmp_path / "live")
+    # C is leaving but managed. OLD has left entirely and remains in durable state.
+    store.save(LiveState(leverage_set={"A": 5, "B": 5, "C": 5, "OLD": 2}))
+    last = int(datetime.now(UTC).timestamp() // 3600 - 1) * 3_600_000
+    for index in range(count):
+        bar = last - (count - 1 - index) * 3_600_000
+        store.append_cycle(
+            {
+                "bar_open_ms": bar,
+                "as_of_ms": bar,
+                "universe": ["A", "B"],
+                "leaving": ["C"],
+                "leverage_tiers": {"set": {"A": 5, "B": 5, "C": 5}, "ideal": {"A": 6, "B": 5, "C": 3}},
+            }
+        )
+    return store
+
+
+def test_status_warns_on_persistent_uniform_settings_only_for_managed_symbols(tmp_path: Path) -> None:
+    store = _tier_cycles(tmp_path)
+    store.append_cycle({"phase": "ERROR"})
+    store.append_cycle({"phase": "SKIPPED"})
+    store.append_cycle({"dry_run": True})
+    output = _status(tmp_path)
+    assert "交易所杠杆 1 个取值" in output
+    assert "本地下发记录" in output and "偏离理想档位 2/3" in output
+    assert "提示：连续 24 个有效周期同档" in output
+    assert "A 5→6" in output and "C 5→3" in output
+    assert '"OLD": 2' in output  # The machine-readable state remains intact.
+
+
+def test_status_distinguishes_short_and_expected_uniformity_from_persistent_divergence(tmp_path: Path) -> None:
+    store = _tier_cycles(tmp_path, 23)
+    output = _status(tmp_path)
+    assert "偏离理想档位 2/3" in output and "提示：连续" not in output
+    same = {"A": 5, "B": 5}
+    store.append_cycle({"universe": list(same), "leverage_tiers": {"set": same, "ideal": same}})
+    output = _status(tmp_path)
+    assert "偏离理想档位 0/2" in output and "提示：连续" not in output
+    mixed = {"A": 5, "B": 6}
+    store.append_cycle({"universe": list(mixed), "leverage_tiers": {"set": mixed, "ideal": same}})
+    output = _status(tmp_path)
+    assert "偏离理想档位 1/2" in output and "提示：连续" not in output
+
+
+def test_status_wont_carry_an_old_warning_through_incomplete_or_invalid_tiers(tmp_path: Path) -> None:
+    store = _tier_cycles(tmp_path)
+    for ideal in ({"A": 6}, {"A": 6, "B": None}, ["A", "B"]):
+        store.append_cycle({"universe": ["A", "B"], "leverage_tiers": {"set": {"A": 5, "B": 5}, "ideal": ideal}})
+        output = _status(tmp_path)
+        assert "分档记录不足" in output and "提示：连续" not in output
+        assert "交易所杠杆 1 个取值" in output
+
+
+def test_tier_warning_is_advisory_for_the_hourly_check(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("beidou_cli.live_cmd.clock_skew_seconds", lambda *args, **kwargs: 0)
+    store = _tier_cycles(tmp_path)
+    store.heartbeat({"phase": "OK"})
+    result = CliRunner().invoke(main, ["live", "status", "--profile", str(_profile(tmp_path)), "--check"])
+    assert result.exit_code == 0, result.output
+    assert "提示：连续 24 个有效周期同档" in result.output
