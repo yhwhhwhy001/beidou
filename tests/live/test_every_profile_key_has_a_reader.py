@@ -54,7 +54,7 @@ from beidou_live.risk_budget import RiskBudgetParams
 
 ROOT = Path(__file__).resolve().parents[2]
 SHIPPED = ROOT / "config" / "live.demo.yaml"
-#: 2026-10-19（切换方案 M2）。键集与 demo 相同，所以同一套表对两份都成立；多一个或少一个键，下面那条就红。
+#: 只有 Demo 声明日换档额度，主网继续用原规则。
 MAINNET = ROOT / "config" / "live.mainnet.yaml"
 TABLES: dict[str, frozenset[str]] = {
     "PROFILE_KEY_READERS": frozenset(PROFILE_KEY_READERS),
@@ -89,7 +89,8 @@ def assert_the_tables_cover(profile: Path) -> None:
         "读它的模块；只有日报读的放 REPORT_ONLY_KEYS，没人读的放 UNREAD_KEYS。"
     )
     stale = {name: sorted(table - keys) for name, table in TABLES.items() if table - keys}
-    assert not stale, f"这些键已经不在 {profile.name} 里，表里还登记着：{stale}"
+    expected = {"PROFILE_KEY_READERS": ["portfolio.leverage_daily_changes"]} if profile == MAINNET else {}
+    assert stale == expected, f"{profile.name} 与读者登记表之间仅允许已知的 Demo 专属键差异，实测 {stale}"
     shared = {
         f"{one} & {other}": sorted(TABLES[one] & TABLES[other])
         for one, other in itertools.combinations(TABLES, 2)

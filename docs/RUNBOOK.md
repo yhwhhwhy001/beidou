@@ -495,11 +495,12 @@ M-010（30 天 income 归因）在当前构造指纹下不满 30 天连续记录
 
 ## Profile 关键字段（`config/live.demo.yaml`）
 
-- `portfolio.leverage: by_vol` —— 每个币的交易所杠杆按它自己的年化波动率分档（分交易对杠杆报告的方案 R1，操作者 2026-09-26 卡片「交易所也分档」；推导见 `docs/analysis/2026-09-26-per-symbol-leverage-first-principles.md` §5.2）。档位 = 离 `max_leverage × leverage_sigma_ref ÷ σ` 对数距离最近的那一档（`leverage_tiers`，1x–15x；k=0.175 下持有的落在 3x–15x）；要换档须连续 `leverage_hysteresis` 个周期（168，一周；24 在 T-11 回放里一天最多换 9 次，超了报告的上限 5）都要换；交易所档位表在当前名义上不收的档位当周期就降；整本书的初始保证金不超过 `auto` 要的，超了就把最低的档往上抬，**从不缩单**。它只决定开仓占用多少保证金——权重、订单、退出都在读它之前就定了。
-  - 每天第一个周期全量重发一次：demo 的接口读不回杠杆，账户重置会一声不响地改回默认。下发被拒或网络出错：保留原设置、告警（`leverage-refused`），循环照常，迟滞满了再试一次。
-  - 读数在 `cycles.jsonl` 每行的 `leverage_tiers`：`ideal`（波动率档位）、`clamped`（被档位表压住的）、`raised`（被保证金不变量抬起的）、`pending`（正在攒周期的）、`sent` / `refused`（这周期发了什么）、`set`（发完之后的设置）、`margin`（分档与 `auto` 下目标书的初始保证金占权益的比例，前者不得超过后者）。
-  - **上线首日要人看一次（T-12）**：重启后第一个整点周期跑完，在交易所界面上逐个币核对杠杆，与 `tail -1 .beidou/live/cycles.jsonl | python3 -c "import json,sys; print(json.load(sys.stdin)['leverage_tiers']['set'])"` 一致。接口读不回，这一步只能人看。
-  - **回滚**：这一行改回 `auto` 再按上面的纪律重启。启动时全量重发 5x，清掉分档的记忆（`leverage_tiered`、`leverage_streaks`）；构造指纹随之变化，监控窗口再清零一次。
+- `portfolio.leverage: by_vol` 按各合约自身年化波动率取最接近 `5 × 0.90 / σ` 的档位（对数距离）。交易所杠杆影响初始保证金，目标数量和退出信号先于分档生成。保证金预检仍可能缩小增加风险的订单。账户总杠杆另用持仓绝对名义合计除以 USDT 权益计算。
+  - 2026-12-12 起，Demo 的 `leverage_hysteresis: 24` 为跨一档的基础等待。以连续偏离现档的有效周期数乘本轮档差，达到 24 即可申请。回到现档清零。新标的有波动率时可立即申请。更大档差优先，其次看等待时间和合约名。
+  - `leverage_daily_changes: 5` 限制每天常规换档。按 UTC 日预扣名额，拒绝和超时占用名额，重启保留当日记录。启动和每日同档重发不占名额。交易所上限和目标组合保证金保护优先，必要纠偏可以超过 5 次。主网保留旧的 168 周期规则。
+  - 先升档，再看可负担的降档。相对全组合使用 auto 节省的保证金最多用一半支持低档位，其余留给仓位权重变化。无法一次到达目标时可选中间档或等待。若升档被拒，暂停依赖它的主动降档。不能用杠杆增加仓位。所有合约的可行档位相同时仍允许同档。
+  - `live status` 按最新有效周期的管理合约统计偏离，连续 24 个有效周期同档且理想档分散时提示。核查 `cycles.jsonl` 的 `leverage_tiers` 下的 `ideal`、`clamped`、`raised`、`pending`、`changes_used`、`sent`、`refused`、`set` 和 `margin`。本地记录与交易所另行核对，可用 Demo 的签名只读 `GET /fapi/v1/symbolConfig` 与 `GET /fapi/v2/positionRisk`。读不到时保留未知。
+  - 回滚到旧分档时将日额度设为 0，等待改回 168，按重启纪律执行。变更和回滚都会分隔构造观察窗口。按 UTC 日期和 `at` 复核每日实际变化，使用 `PYTHONPATH=. .venv/bin/python scratchpad/leverage_policy_replay.py --cycles <旧版日志快照>` 复算切换前后的同一批输入。
 - `portfolio.leverage: auto` —— 每个币的交易所杠杆按 `max_gross / margin_cap` 与档位上限推导（5x，D-016）；写死整数则固定。`by_vol` 之前的出厂值，也是它的回滚值。
 - `portfolio.max_gross_denominator: usdt_equity` —— 守卫把 gross 截在 `max_gross` × USDT 余额（`usdt_equity`，交易所 USDT 的 `marginBalance`），不再是 × 总权益（操作者 2026-09-28 裁定 `risk-g11-denominator`）。账户约 43% 的权益是 BTC 抵押品时，上限约是 1.14 × 总权益。`margin_cap` 不用另改：D-016 按两者之比定杠杆，上限处的保证金自然是 USDT 余额的一个比例。`max_weight` 与日亏暂停仍按总权益。
   - 读不到 USDT 余额（或它不为正）时守卫只减不加，原因码 `NO_USDT_EQUITY`，边沿触发告警一次。先看账户接口的 `assets` 里有没有 USDT 那一行，不要把这一项改回 `equity` 来「修」。

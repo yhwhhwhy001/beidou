@@ -255,6 +255,7 @@ class LiveConfig:
     leverage_sigma_ref: float = 0.90
     leverage_tiers: tuple[int, ...] = VOL_TIERS
     leverage_hysteresis: int = 168
+    leverage_daily_changes: int = 0  # zero keeps the original by_vol policy
     # D-031's shape, one source over: how many consecutive cycles a symbol may return no closed bars
     # before the loop stops holding it and flattens it as delisted.  1 reproduces the behaviour this
     # field was added to make visible - a single empty REST answer zeroed the target, `plan_rebalance`
@@ -321,6 +322,8 @@ class LiveEngine:
         state: LiveState | None = None,
     ) -> None:
         self.config = config
+        if config.leverage_daily_changes and (config.account_gate is not None or config.mainnet_limits is not None):
+            raise ValueError("daily leverage scheduling is only supported on Demo")
         if config.mainnet_limits is not None and (config.account_gate is None or order_concurrency != 1):
             raise ValueError("mainnet pilot limits require an account gate and serial order execution")
         self.model = model
@@ -1245,14 +1248,16 @@ class LiveEngine:
             # lifts the relative band off reductions - the rung is a risk action, not a rebalance.
             deescalating=bool(ladder.get("acting")),
         )
+        margin_debit = 0.0
         if config.leverage_mode == "by_vol":
             # `by_vol`: after the orders are planned - leverage decides none of them - and before the pre-check,
             # so the pre-check reads the settings this cycle's orders will actually meet at the venue.
             record["leverage_tiers"] = await self._retier_leverage(targets, decision.targets, snapshot)
+            margin_debit = record["leverage_tiers"].get("margin_debit", 0.0)
         if orders and (config.mainnet_limits is None or config.mainnet_limits.planned_gross_usdt is None):
             orders, margin = scale_orders_to_margin(
                 orders,
-                snapshot.available_margin(self.state.leverage_set, config.leverage),
+                max(0.0, snapshot.available_margin(self.state.leverage_set, config.leverage) - margin_debit),
                 self.state.leverage_set,
                 self.rules,
                 buffer=config.margin_buffer,
@@ -2141,16 +2146,8 @@ class LiveEngine:
     async def _ensure_leverage(self, symbols: Sequence[str], *, reassert: bool = False) -> None:
         """Set the derived leverage on the venue; a refusal keeps the old setting and never stops the loop.
 
-        ``state.leverage_set`` records what this loop last SENT, never what the venue holds.  Every
-        endpoint that could report the setting back reads 0 or null on demo-fapi - positionRisk v2 and
-        v3, the /fapi/v2/account rows, /fapi/v1/symbolConfig, all four checked 2026-09-04 - so a drift
-        this loop did not cause is invisible here, and skipping the POST because the *record* already
-        matches makes that cache authoritative over the venue.  It is not: an account reset takes the
-        venue's setting back to its default and leaves the record untouched, and that reset is a thing
-        this account does - on 2026-09-04 fifteen positions vanished between two cycles with no order
-        from this loop, after which the leverage the record claimed was never re-sent.  ``reassert``
-        posts unconditionally; startup does, because the POST is idempotent, costs one weight unit per
-        symbol, and is the only channel that can make the venue agree with the record.
+        The ledger tracks acknowledgements. Demo readback has varied across API versions.
+        Reassert on startup even on a cache hit, since an account reset can cause drift.
         """
         await self._push_leverage(await self._leverage_targets(symbols), reassert=reassert)
 
@@ -2176,6 +2173,8 @@ class LiveEngine:
                 continue
             try:
                 applied = await self.venue.set_leverage(symbol, leverage)
+                if self.config.leverage_daily_changes and (type(applied) is not int or applied != leverage):
+                    raise ValueError(f"unexpected leverage acknowledgement {applied} for {leverage}x")
                 if limits is not None and applied != leverage:
                     raise MainnetExecutionBlocked(
                         f"leverage acknowledgement {applied} differs from requested {leverage}"
@@ -2208,22 +2207,15 @@ class LiveEngine:
     async def _retier_leverage(self, targets: Any, weights: Mapping[str, float], snapshot: Snapshot) -> dict[str, Any]:
         """`by_vol`, once a cycle and before the margin pre-check: move each exchange leverage toward its vol tier.
 
-        `plan_leverage` decides; this sends it and keeps the state that makes the next cycle's decision
-        (which symbols are tiered, the hysteresis streaks).  The first cycle of a UTC day re-sends every
-        setting (S4): the venue cannot report the setting back on demo-fapi, and an account reset puts
-        it back to the default without a word (2026-09-04), so a daily send is the only repair channel.
-        The day is the clock's, as at startup, so a restart does not re-send twice.  A dry run decides
-        and records and sends nothing.
-
-        A symbol with a sigma this cycle counts as tiered from here on even if its send was refused.
-        The venue kept the old setting, `leverage_set` still says so, and hysteresis asks again once the
-        new tier has held for `leverage_hysteresis` cycles: a setting the venue will not take is retried
-        and alerted once per hysteresis (a week as shipped), not every hour (KILL-R7's 36 identical lines).
+        Daily reassertion repairs drift. Only changes consume the Demo allowance, including
+        reservations whose sends fail. Dry runs neither change settings nor consume allowance.
         """
         config, managed, day = self.config, self.managed_symbols(), _utc_day(self.clock.now_ms())
         tables = await self._bracket_tables(day)
         cap = config.guards.max_gross, config.margin_cap, config.max_leverage
         first = {symbol: rows[0][1] for symbol, rows in tables.items() if rows}  # bracket 1, what `auto` reads
+        limit = config.leverage_daily_changes
+        used = self.state.leverage_changes_used if self.state.leverage_changes_day == day else 0
         plan = plan_leverage(
             managed=managed,
             sigma=dict(getattr(targets, "asset_vol", {}) or {}),
@@ -2240,6 +2232,7 @@ class LiveEngine:
             sigma_ref=config.leverage_sigma_ref,
             tiers=config.leverage_tiers,
             cycles=config.leverage_hysteresis,
+            change_budget=max(0, limit - used) if limit else None,
         )
         equity = snapshot.equity
         row: dict[str, Any] = {
@@ -2254,7 +2247,46 @@ class LiveEngine:
         if config.dry_run:
             return {**row, "wanted": plan.wanted}
         reassert = self.state.leverage_reasserted_day != day
-        sent, refused = await self._push_leverage(plan.wanted, reassert=reassert)
+        if limit:
+            # Charge the day before sending. A refusal or a crash cannot buy another attempt.
+            # Save only the reservation on top of the last completed state, not a partial cycle.
+            before = dict(self.state.leverage_set)
+            unknown = plan.wanted.keys() - before.keys()
+            changes = sum(before.get(s, v) != v for s, v in plan.wanted.items())
+            self.state.leverage_changes_day = day
+            self.state.leverage_changes_used = used + changes
+            if changes:
+                saved = self.store.load()
+                saved.leverage_changes_day, saved.leverage_changes_used = day, used + changes
+                self.store.save(saved)
+            row.update(changes_used=used + changes, daily_limit=limit)
+            # Never spend a release that was refused. Still honour mandatory bracket cuts.
+            cuts = {s: v for s, v in plan.wanted.items() if before.get(s, v) > v and s not in plan.clamped}
+            # Retry an unconfirmed initial setting only on the daily reassertion.
+            sent, refused = await self._push_leverage(
+                {s: v for s, v in plan.wanted.items() if s not in cuts and (reassert or s not in unknown)},
+                reassert=reassert,
+            )
+            if refused or unknown - sent.keys():
+                row["deferred"] = sorted(cuts)
+            else:
+                lowered, failed = await self._push_leverage(cuts)
+                sent.update(lowered)
+                refused.update(failed)
+            # A reliable availableBalance predates these changes. The fallback already uses
+            # updated tiers. Never credit new headroom before the next venue snapshot.
+            if snapshot.account.margin_fields_reliable:
+                # A timeout on a decrease could mean it was applied. Reserve the extra margin.
+                assumed = {s: min(before[s], plan.wanted[s]) for s in refused if before.get(s)}
+                assumed.update(sent)
+                debit = sum(
+                    abs(pos.notional) * (1 / assumed[s] - 1 / before[s])
+                    for s, pos in snapshot.positions.items()
+                    if s in assumed and before.get(s)
+                )
+                row["margin_debit"] = max(0.0, debit)
+        else:
+            sent, refused = await self._push_leverage(plan.wanted, reassert=reassert)
         if reassert:
             self.state.leverage_reasserted_day = day
         self.state.leverage_streaks = plan.streaks
@@ -3288,6 +3320,7 @@ def construction_fingerprint(config: LiveConfig) -> dict[str, Any]:
             "sigma_ref": config.leverage_sigma_ref,
             "tiers": list(config.leverage_tiers),
             "hysteresis": config.leverage_hysteresis,
+            **({"daily_changes": config.leverage_daily_changes} if config.leverage_daily_changes else {}),
         },
         "strategy_weights": dict(sorted(config.strategy_weights.items())),
     }
