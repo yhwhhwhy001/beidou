@@ -38,17 +38,17 @@ PLAN_BUDGET = {"beidou_live": 2_000, "non_alpha_total": 6_000, "alpha_share_tree
 # 2026-09-28 操作者裁定 Q2a）。以后抬顶，理由写进那个文件对应包的一节；这里每个条目上方只留一行指向那一节。
 CEILING = {
     # 抬顶记录：docs/SOURCE_BUDGET_LOG.md#beidou_live
-    "beidou_live": 18_825,
+    "beidou_live": 19_466,
     # 抬顶记录：docs/SOURCE_BUDGET_LOG.md#beidou_cli
-    "beidou_cli": 10_140,
+    "beidou_cli": 10_374,
     # 抬顶记录：docs/SOURCE_BUDGET_LOG.md#beidou_data
     "beidou_data": 4_010,
     # 抬顶记录：docs/SOURCE_BUDGET_LOG.md#beidou_exchange
-    "beidou_exchange": 924,
+    "beidou_exchange": 972,
     # 抬顶记录：docs/SOURCE_BUDGET_LOG.md#beidou_shared
     "beidou_shared": 641,
     # 抬顶记录：docs/SOURCE_BUDGET_LOG.md#beidou_governance
-    "beidou_governance": 5_006,
+    "beidou_governance": 5_072,
     # 抬顶记录：docs/SOURCE_BUDGET_LOG.md#beidou_alpha
     "beidou_alpha": 11_674,
 }

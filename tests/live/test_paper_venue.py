@@ -29,7 +29,7 @@ async def test_paper_venue_fills_marks_and_persists(tmp_path: Path) -> None:
         OrderRequest("ETHUSDT", Side.SELL, Decimal("0.05"), "bd-2-ETHUSDT", reduce_only=True)
     )
     assert close.status == "FILLED" and reloaded.qty.get("ETHUSDT", 0.0) == 0.0
-    income = await reloaded.income(0, 1)
+    income = await reloaded.income(0, 10**15)
     assert any(row["incomeType"] == "REALIZED_PNL" for row in income)
 
 
@@ -58,3 +58,19 @@ async def test_paper_reloads_legacy_roundoff_without_changing_genuine_off_step_q
     ack = await venue.place_order(OrderRequest("ETHUSDT", Side.BUY, Decimal("0.34"), "resume-close", reduce_only=True))
     assert ack.executed_qty == Decimal("0.34")
     assert set(await venue.positions()) == {"BNBUSDT"}
+
+
+async def test_paper_income_is_replayable_after_a_close_and_restart(tmp_path: Path) -> None:
+    path = tmp_path / "paper.json"
+    venue = PaperVenue(rules=DEFAULT_RULES, state_path=path, now_ms=lambda: 10)
+    venue.mark({"ETHUSDT": 2_000.0})
+    await venue.place_order(OrderRequest("ETHUSDT", Side.SELL, Decimal("0.05"), "open"))
+    venue.mark({"ETHUSDT": 2_100.0})
+    await venue.place_order(OrderRequest("ETHUSDT", Side.BUY, Decimal("0.05"), "close", reduce_only=True))
+    restarted = PaperVenue(rules=DEFAULT_RULES, state_path=path)
+    rows = await restarted.income(0, 20)
+    assert len(rows) == 3
+    assert len({row["tranId"] for row in rows}) == 3
+    assert sum(row["income"] for row in rows) == pytest.approx((await restarted.account()).wallet_balance - 10_000)
+    assert rows == await restarted.income(0, 20)
+    assert not await restarted.income(10, 20)

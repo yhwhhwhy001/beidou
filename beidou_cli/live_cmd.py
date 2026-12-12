@@ -33,8 +33,10 @@ from urllib.parse import urlsplit
 import click
 import httpx
 
+from beidou_alpha.model import AlphaModel
 from beidou_alpha.overlays.exits import ExitParams
 from beidou_alpha.panel import interval_seconds
+from beidou_alpha.portfolio import PortfolioParams
 from beidou_alpha.registry import Registry
 from beidou_alpha.validation.ledger import MINED_SEARCH_STRATEGY, parse_ledger, resolve_ledger_path
 from beidou_cli import live, report
@@ -42,7 +44,7 @@ from beidou_cli.governance_cmd import _gate as startup_gate
 from beidou_data.alignment import read_spot_verification
 from beidou_data.binance_public import DEFAULT_BASE_URL, PublicClient
 from beidou_data.store import MetricsStore, interval_ms
-from beidou_exchange.guard import MAINNET_HOSTS, MainnetRelease
+from beidou_exchange.guard import MAINNET_HOSTS, GuardError, MainnetRelease, mainnet_refusal
 from beidou_governance.policy import policy_digest
 from beidou_live.alerts import HOURLY_CALLER_WINDOW_SECONDS, WebhookAlerts, redacted
 from beidou_live.backup import BACKUP_KEEP, BackupRefused, write_backup
@@ -66,24 +68,31 @@ from beidou_live.config import (
     resolve_universe,
     universe_sink,
 )
+from beidou_live.construction import runtime_source_digest, runtime_source_files
 from beidou_live.deadman import LOOP_URL_ENV, MAINNET_URL_ENV, loop_url, mainnet_watch_problems
+from beidou_live.demo_recovery import DemoReconciliationRequired
 from beidou_live.engine import (
     BreakerTripped,
     LiveEngine,
     StopRequested,
+    construction_fingerprint,
     engage_kill_switches,
     registry_digest,
     release_kill_switches,
 )
 from beidou_live.execution_fidelity import ReplayInputs
+from beidou_live.exposure_limits import exposure_refusal
 from beidou_live.factor_loadings import archive_funding, archive_history, factor_reading
+from beidou_live.guards import GuardParams
 from beidou_live.health import STUCK_IN_ERROR_STREAK, cycle_health, schedule_health
 from beidou_live.inputs import required_history
 from beidou_live.lock import APP_SUPPORT, LockBusy, SingleInstanceLock, account_lock_path
+from beidou_live.mainnet_approval import MainnetApproval, approval_fingerprint
 from beidou_live.mainnet_execution import PLANNED_GROSS_ENV, MainnetExecutionBlocked, MainnetLimits
-from beidou_live.paper import PaperVenue
+from beidou_live.paper import PaperVenue, paper_wallet_check
 from beidou_live.ports import Venue
 from beidou_live.probe import probes_from_registry
+from beidou_live.reconciler import take_snapshot
 from beidou_live.risk_budget import RiskBudgetParams
 from beidou_live.scheduler import SystemClock
 from beidou_live.staleness import RULES, rules_binding
@@ -302,6 +311,7 @@ def refuse_second_instance(busy: LockBusy) -> tuple[int, str]:
 )
 @click.option("--mainnet", is_flag=True, help=MAINNET_OPTION_HELP)
 @click.option("--attended-pilot", is_flag=True, help="run one supervised mainnet cycle with the existing alert channel")
+@click.option("--approval-preview", is_flag=True, help="print the mainnet approval fingerprint without connecting")
 @click.option("--data-root", default=".beidou/data", show_default=True)
 @click.option(
     "--registry",
@@ -339,6 +349,7 @@ def live_run(
     attended_pilot: bool,
     data_root: str,
     verbose: bool,
+    approval_preview: bool = False,
 ) -> None:
     """Run the bar-driven live loop against the configured venue (demo unless the guard releases mainnet)."""
     _logging(verbose)
@@ -376,6 +387,8 @@ def live_run(
         if not budgeted:
             raise click.ClickException(f"--attended-pilot requires {PLANNED_GROSS_ENV} below the gross limit")
     release = venue_release(profile, payload, flag=mainnet)
+    if approval_preview and (gate is None or not mainnet or not armed or paper or dry_run):
+        raise click.ClickException("--approval-preview requires the intended armed mainnet arguments")
     if gate is not None and armed and not (dry_run or paper) and (allow_unvalidated or symbols.strip()):
         raise click.ClickException("mainnet armed runs require validated evidence and the configured universe")
     if registry_override:
@@ -443,6 +456,43 @@ def live_run(
         problems = mainnet_watch_problems(alerts.urls, deadman_url)
         if problems:
             raise click.ClickException("mainnet refuses to start unwatched: " + "; ".join(problems))
+    approval = None
+    if gate is not None and trades:
+        approved_limits = config.mainnet_limits
+        assert approved_limits is not None
+        if not mainnet:
+            raise click.ClickException("a mainnet approval requires --mainnet")
+        loaded = [Path(profile), Path(payload["registry"]), Path(payload["costs"])]
+        loaded.extend(Path(data_root) / name for name in ("membership.json", "membership.parquet"))
+        loaded.extend(runtime_source_files())
+        loaded.extend(
+            Path(str(entry.evidence["report"]))
+            for entry in registry.enabled
+            if entry.evidence and entry.evidence.get("report")
+        )
+        refusal = mainnet_refusal(release) if not approval_preview else None
+        if refusal:
+            raise click.ClickException(refusal)
+        try:
+            key = env_secret(str(payload["venue"]["api_key_env"]))
+            fingerprint = approval_fingerprint(
+                profile=payload,
+                paths=loaded,
+                universe=universe,
+                api_key=key,
+                limits=approved_limits,
+                equity_cap=gate.max_equity_usdt(),
+                mode="attended" if attended_pilot else "unattended",
+                cycles=cycles,
+            )
+            if approval_preview:
+                click.echo(json.dumps({"approval_fingerprint": fingerprint, "universe": universe}))
+                return
+            approval = MainnetApproval.read(release.signoff_path, fingerprint)
+        except (KeyError, OSError, GuardError) as exc:
+            raise click.ClickException(str(exc)) from exc
+        release = replace(release, write_check=approval.check)
+        config = replace(config, universe_pinned=True)
     market = build_market_data(payload)
     venue: Venue
     if paper:
@@ -455,7 +505,7 @@ def live_run(
     else:
         venue = build_venue(payload, (config.kill_switch_path, *config.kill_switch_paths), mainnet=release)
     pool = None
-    if trades and not attended_pilot:
+    if trades and gate is None:
         pool = build_pool(payload, market)
     # DL-L6: `launchctl unload` sends SIGTERM and SIGKILLs after ExitTimeOut (30s in the plist).
     # Without this the loop dies wherever it is, which during a cycle means orders sent and not yet
@@ -492,7 +542,8 @@ def live_run(
                 spot_verification=read_spot_verification(data_root),
                 # Read always, write only from demo's account process; see `trades_the_account` and `writes_the_data_root`.
                 record_metrics=writes_data,
-                journal_demo_orders=trades and gate is None,
+                journal_demo_orders=(trades or (paper and not dry_run)) and gate is None,
+                runtime_build=runtime_source_digest(),
                 deadman_url=deadman_url,
             )
             leverage = config.leverage_mode if config.leverage_mode != "fixed" else str(config.leverage)
@@ -527,7 +578,11 @@ def live_run(
             raise SystemExit(code) from None
 
     try:
+        if approval is not None:
+            approval.consume(APP_SUPPORT / "mainnet-approvals")
         done = asyncio.run(main())
+    except GuardError as exc:
+        raise click.ClickException(str(exc)) from exc
     except BreakerTripped as tripped:
         if attended_pilot:
             raise click.ClickException(f"pilot stopped before completing its cycle: {tripped}") from None
@@ -619,7 +674,18 @@ def live_soak(state_dir: str, days: float, root: str, check: bool) -> None:
             raise click.ClickException(f"invalid {observation}: {exc}") from exc
         click.echo(f"修复后观察轮 {since.isoformat()}")
     click.echo(render(reading))
-    if check and not reading.passes:
+    wallet_problem = None
+    paper_state = Path(state_dir) / "paper_venue.json"
+    if paper_state.exists():
+        store = StateStore(state_dir)
+        try:
+            wallet_problem = paper_wallet_check(
+                paper_state, store.read_jsonl(store.attribution_path), store.load().last_income_ms
+            )
+        except (OSError, ValueError, KeyError, TypeError, StateUnreadable):
+            wallet_problem = "Paper 钱包或归因账本读回不完整"
+        click.echo(f"PAPER_ACCOUNT_FAIL {wallet_problem}" if wallet_problem else "Paper 钱包及收入归因对账通过")
+    if check and (not reading.passes or wallet_problem is not None):
         raise SystemExit(1)
 
 
@@ -661,7 +727,45 @@ def _tier_status(store: StateStore) -> tuple[list[int], str]:
     return values, note
 
 
+async def _demo_account_check(payload: dict[str, Any], state: LiveState, guards: GuardParams) -> list[str]:
+    venue = build_venue(payload, kill_switch_targets(payload))
+    symbols = sorted(set(state.universe) | set(state.leaving))
+    try:
+        snapshot, tiers, hedge, mode, orders, algo = await asyncio.gather(
+            take_snapshot(venue, symbols),
+            venue.configured_leverage(),
+            venue.hedge_mode(),
+            venue.margin_mode(),
+            venue.open_orders(),
+            venue.has_open_algo_orders(),
+        )
+    finally:
+        await venue.aclose()
+    problems = []
+    drifted = [
+        symbol
+        for symbol in symbols
+        if not tiers.get(symbol)
+        or tiers[symbol] != state.leverage_set.get(symbol)
+        or (symbol in snapshot.positions and snapshot.positions[symbol].leverage != tiers[symbol])
+    ]
+    click.echo(f"交易所杠杆读回：{len(symbols) - len(drifted)}/{len(symbols)} 与账本相符")
+    if drifted or not symbols:
+        problems.append("交易所杠杆不一致或未核验：" + "、".join(drifted))
+    if hedge or mode["multi_assets"] != expects_multi_assets(payload) or set(symbols) & set(mode["isolated_symbols"]):
+        problems.append("交易所持仓或保证金模式与配置不一致")
+    if orders or algo or not snapshot.positions_agree() or snapshot.foreign_positions or not snapshot.account.can_trade:
+        problems.append("签名核对发现挂单、外部仓位或账户与持仓接口不一致")
+    exposure = exposure_refusal(snapshot, guards)
+    if exposure:
+        problems.append(f"实际敞口检查：{exposure}")
+    if snapshot.account.usdt_equity and snapshot.account.usdt_equity > 0:
+        click.echo(f"实际总敞口：{snapshot.gross_notional() / snapshot.account.usdt_equity:.4f} 倍 USDT 权益")
+    return problems
+
+
 @live.command("status")
+@click.option("--exchange-readback", is_flag=True, help="verify signed Demo positions and leverage")
 @click.option("--profile", default="config/live.demo.yaml", show_default=True)
 @click.option("--paper", is_flag=True, help="inspect the paper-mode state directory instead")
 @click.option(
@@ -691,6 +795,7 @@ def live_status(
     max_skew_seconds: float,
     min_success_rate: float,
     min_success_window: int,
+    exchange_readback: bool = False,
 ) -> None:
     """Show heartbeat and state written by the running loop."""
     payload = load_profile(profile)
@@ -718,11 +823,39 @@ def live_status(
     click.echo(risk_adaptation_headline(adaptation))
     plain = plain_leverage_lines(adaptation)
     click.echo("\n".join([plain[0], *(f"  {line}" for line in plain[1:])]))
+    exchange_problems: list[str] = []
+    if exchange_readback:
+        if paper or payload.get("profile") != "demo" or account_gate(payload) is not None:
+            raise click.ClickException("--exchange-readback requires the Demo trading profile")
+        _, registry = build_model_from_profile(payload)
+        config = live_config(payload, state.universe, registry, dry_run=False)
+        try:
+            exchange_problems = asyncio.run(_demo_account_check(payload, state, config.guards))
+        except Exception as exc:
+            exchange_problems = [f"交易所读回未验证（{type(exc).__name__}）"]
+        recorded_construction = (heartbeat or {}).get("construction")
+        if isinstance(recorded_construction, dict):
+            recorded_construction = recorded_construction.get("digest")
+        if (
+            not recorded_construction
+            or construction_fingerprint(config)["digest"][:12] != str(recorded_construction)[:12]
+        ):
+            exchange_problems.append("运行构造与磁盘配置未对齐")
+        if (heartbeat or {}).get("runtime_build") != runtime_source_digest():
+            exchange_problems.append("进程代码版本与磁盘不一致或缺少版本证据")
+        recent_cycle = last_scored_cycle(store) or {}
+        tier_report = recent_cycle.get("leverage_tiers") or {}
+        if tier_report.get("refused"):
+            exchange_problems.append("最新周期含被拒的杠杆设置")
+        if "个有效周期同档" in note:
+            exchange_problems.append(note)
+        for problem in exchange_problems:
+            click.echo(problem)
     if not check:
         return
     interval = str((payload.get("market_data", {}) or {}).get("interval", "1h"))
     threshold = max_age_seconds if max_age_seconds is not None else 2.0 * interval_seconds(interval)
-    problems: list[str] = []
+    problems: list[str] = list(exchange_problems)
     if state.demo_order_intents:
         problems.append(f"Demo 有 {len(state.demo_order_intents)} 笔待核对订单，暂停增加敞口")
     skew = clock_skew_seconds(
@@ -903,6 +1036,7 @@ def live_verify(profile: str, paper: bool, tolerance: float, check: bool, data_r
                 # against `universe`, which adds the `leaving` symbols this reproduction fetches.
                 reference_symbols=list(state.universe) or universe,
                 previous_contributions=replay["previous"],
+                recorded_model_targets=(scored_cycle.get("verification_inputs") or {}).get("model_targets"),
             )
         finally:
             await market.aclose()
@@ -945,20 +1079,20 @@ def live_flatten(profile: str, yes: bool, reconcile_only: bool, mainnet: bool, d
     _logging(False)
     payload = load_profile(profile)
     gate = account_gate(payload)
-    release = venue_release(profile, payload, flag=mainnet)
-    model, registry = build_model_from_profile(payload)
-    universe = resolve_universe(payload, None, data_root)
-    config = live_config(payload, universe, registry, dry_run=False)
+    release = replace(venue_release(profile, payload, flag=mainnet), exit_only=True)
+    registry = Registry(1, "mean", 0.0, ())
+    model = AlphaModel((), PortfolioParams(), "1h")
+    config = live_config(
+        {k: v for k, v in payload.items() if k in ("profile", "venue", "guards", "paths")}, [], registry, dry_run=False
+    )
 
+    if not reconcile_only:
+        engaged = engage_kill_switch(payload, f"engaged by `beidou live flatten` {datetime.now(UTC).isoformat()}")
+        click.echo(f"kill switch engaged: {engaged}")
     venue = build_venue(payload, (config.kill_switch_path, *config.kill_switch_paths), mainnet=release)
 
     async def main() -> None:
         try:
-            if not reconcile_only:
-                engaged = engage_kill_switch(
-                    payload, f"engaged by `beidou live flatten` {datetime.now(UTC).isoformat()}; release to resume\n"
-                )
-                click.echo(f"kill switch engaged: {engaged}")
             # The same host lock as live run. A stopped writer must release the journal before handoff.
             lock = SingleInstanceLock(account_lock_path(gate.host)) if gate is not None else nullcontext()
             with lock:
@@ -973,7 +1107,11 @@ def live_flatten(profile: str, yes: bool, reconcile_only: bool, mainnet: bool, d
                     click.echo(f"state.json 读不动，用空状态继续平仓（平仓只需要交易所仓位）：{exc}", err=True)
                     state = LiveState()
                 execution_config = config
-                if reconcile_only and state.mainnet_order_intent.get("reduce_only") is False:
+                if (
+                    reconcile_only
+                    and state.mainnet_order_intent.get("reduce_only") is False
+                    and not state.mainnet_order_intent.get("approved_order_usdt")
+                ):
                     execution_config = replace(config, mainnet_limits=MainnetLimits.from_env())
                 alert_config = (payload.get("alerts", {}) or {}) if gate is not None and not reconcile_only else {}
                 alerts = WebhookAlerts(
@@ -1004,7 +1142,7 @@ def live_flatten(profile: str, yes: bool, reconcile_only: bool, mainnet: bool, d
         asyncio.run(main())
     except LockBusy as exc:
         raise click.ClickException("another mainnet writer is running; stop it before handing off the account") from exc
-    except (MainnetExecutionBlocked, ValueError) as exc:
+    except (MainnetExecutionBlocked, DemoReconciliationRequired, GuardError, ValueError) as exc:
         raise click.ClickException(str(exc)) from exc
 
 

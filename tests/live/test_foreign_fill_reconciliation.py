@@ -118,7 +118,7 @@ async def test_the_join_runs_income_tradeid_to_orderid_to_our_own_orders(panel: 
     engine = _engine(tmp_path, venue, panel)
     engine.store.append_trade({"symbol": "BTCUSDT", "order_id": "55", "status": "FILLED"})
 
-    assert await engine._own_trade_ids(HOST_NOW - 3_600_000, HOST_NOW) == {"111"}
+    assert await engine._own_trade_ids(HOST_NOW - 3_600_000, HOST_NOW) == {("BTCUSDT", "111")}
 
 
 async def test_an_order_placed_this_run_is_recognised_before_the_log_is_re_read(panel: Panel, tmp_path: Path) -> None:
@@ -127,10 +127,10 @@ async def test_an_order_placed_this_run_is_recognised_before_the_log_is_re_read(
     assert engine._placed_order_ids() == set()
 
     class _Report:
-        ack = type("Ack", (), {"order_id": "88"})()
+        ack = type("Ack", (), {"order_id": "88", "symbol": "BTCUSDT"})()
 
     engine._remember_order(_Report())  # type: ignore[arg-type]
-    assert "88" in engine._placed_order_ids()
+    assert ("BTCUSDT", "88") in engine._placed_order_ids()
 
 
 async def test_a_venue_with_no_user_trades_attributes_everything(panel: Panel, tmp_path: Path) -> None:

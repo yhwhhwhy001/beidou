@@ -97,7 +97,11 @@ PREFIX=
 NOTIFY_LABEL=
 live_check() {
   if [ "$1" = status ]; then
-    "$REPO/.venv/bin/beidou" live status ${PROFILE:+--profile "$PROFILE"} --check --max-age-seconds "$HEARTBEAT_MAX_AGE_SECONDS"
+    local signed_readback=()
+    if [ -z "$PROFILE" ]; then
+      signed_readback=(--exchange-readback)
+    fi
+    "$REPO/.venv/bin/beidou" live status ${PROFILE:+--profile "$PROFILE"} --check --max-age-seconds "$HEARTBEAT_MAX_AGE_SECONDS" ${signed_readback[@]+"${signed_readback[@]}"}
   else
     "$REPO/.venv/bin/beidou" live "$1" ${PROFILE:+--profile "$PROFILE"} --check
   fi
@@ -227,6 +231,11 @@ if [ -f "$REPO/.beidou/paper-l3/cycles.jsonl" ]; then
     echo "[$(stamp)] ok   soak"
   else
     echo "[$(stamp)] soak not yet passing:"; echo "$output" | sed "s/^/           /"
+    paper_failure="$(printf '%s\n' "$output" | awk '/^PAPER_ACCOUNT_FAIL / { print }')"
+    if [ -n "$paper_failure" ]; then
+      failed=1
+      notify "paper-wallet" "$(printf '%s\n' "$paper_failure" | tr '\n' ' ')"
+    fi
   fi
 fi
 # 宿主外 dead-man（WP-R1，D-P4 重开，2026-09-28）。宿主一停，上面每一行连同 notify 都跟着停，所以要由宿主外的

@@ -119,6 +119,12 @@ class FakeVenue:
         self.leverage[symbol] = leverage
         return leverage
 
+    async def configured_leverage(self) -> dict[str, int]:
+        return dict(self.leverage)
+
+    async def has_open_algo_orders(self) -> bool:
+        return False
+
     async def place_order(self, request: OrderRequest) -> OrderAck:
         self.calls.append(f"place_order:{request.client_order_id}")
         if self.errors_to_inject:

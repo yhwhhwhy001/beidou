@@ -877,9 +877,10 @@ def _tradable_drawdown_line(block: Mapping[str, Any]) -> str:
     """
     if not block.get("enforced"):
         return f"not enforced ({block.get('why', 'no reason recorded')})"
-    rungs = block.get("rungs_in_this_denominator") or {}
+    rungs = block.get("r8_constant_peak_sensitivity") or {}
     tail = (
-        f"；同一梯在这个分母下 = de-escalate {rungs['deescalate_at']:.0%} / rollback {rungs['rollback_at']:.0%}"
+        f"。固定高点、等额新亏损情景下的 R8 两档 USDT 回撤约为 "
+        f"{rungs['deescalate']['usdt_drawdown_at_trigger']:.1%} / {rungs['rollback']['usdt_drawdown_at_trigger']:.1%}"
         if rungs
         else ""
     )
@@ -1340,7 +1341,7 @@ def plain_leverage_lines(block: Mapping[str, Any]) -> list[str]:
     rows = [row for row in block.get("rows") or [] if row.get("weight")]
     below = [row["symbol"] for row in rows if isinstance(floor, int | float) and abs(row["weight"]) < floor]
     held = sorted((row for row in rows if row["symbol"] not in below), key=lambda row: -abs(row["weight"]))
-    lines = [f"真实杠杆（白话）：本轮没有读得出的持仓；{venue}"]
+    lines = [f"真实杠杆（白话）：本轮没有可计算的目标；{venue}"]
     if held:
         risk = sum(row["risk"] for row in held)
         shares = [row["risk"] / risk for row in held]
@@ -1352,7 +1353,7 @@ def plain_leverage_lines(block: Mapping[str, Any]) -> list[str]:
                 f"风险份额 {share:.1%}"
                 for row, share in zip(held, shares, strict=True)
             ),
-            f"合计 {len(held)} 个持仓，真实杠杆合计 {sum(abs(row['weight']) for row in held):.2f}x；"
+            f"合计 {len(held)} 个持仓目标，目标敞口合计 {sum(abs(row['weight']) for row in held):.2f}x；"
             f"最高的 {held[0]['symbol']} 是最低的 {held[-1]['symbol']} 的 "
             f"{abs(held[0]['weight']) / abs(held[-1]['weight']):.1f} 倍，风险份额在 {min(shares):.1%}–{max(shares):.1%} 之间",
         ]

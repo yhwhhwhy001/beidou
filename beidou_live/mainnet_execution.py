@@ -132,8 +132,11 @@ class MainnetLimits:
         if projected > self.symbol_usdt:
             return "MAINNET_SYMBOL_LIMIT"
         exposure[order.symbol] = projected
-        if sum(exposure.values()) > self.gross_usdt:
+        projected_gross = sum(exposure.values())
+        if projected_gross > self.gross_usdt:
             return "MAINNET_GROSS_LIMIT"
+        if self.planned_gross_usdt is not None and projected_gross > self.planned_gross_usdt:
+            return "MAINNET_PLANNED_GROSS_LIMIT"
         return None
 
     def checked_exposure(self, snapshot: Snapshot) -> tuple[dict[str, Decimal], str | None]:
@@ -252,6 +255,7 @@ class MainnetOrderIntent:
     reduce_only: bool
     bar_open_ms: int | None
     decision_close: float | None
+    approved_order_usdt: str | None = None
 
     def matches_terminal_ack(self, ack: OrderAck) -> bool:
         return not (

@@ -368,6 +368,8 @@ def attributed_drawdown_state(
     rows: Sequence[Mapping[str, Any]],
     attribution: Sequence[Mapping[str, Any]],
     params: RiskBudgetParams,
+    *,
+    usdt_basis: bool = False,
 ) -> dict[str, Any]:
     """R8's ruler: the drawdown of the equity path with collateral repricing taken out.
 
@@ -444,8 +446,8 @@ def attributed_drawdown_state(
     marked_from: float | None = None
     marked_rows = 0
     for row in rows:
-        value = row.get("equity")
-        if not isinstance(value, int | float) or value <= 0:
+        value = (row.get("collateral") or {}).get("usdt_equity") if usdt_basis else row.get("equity")
+        if not isinstance(value, int | float) or not math.isfinite(value) or value <= 0:
             continue
         equity = float(value)
         try:
@@ -547,6 +549,7 @@ def attributed_drawdown_state(
         # taken with the number in hand rather than after the drift has already moved the rung.
         "equity_over_peak": (equity / peak) if peak > 0 else None,
         "base": base,
+        "equity_basis": "USDT" if usdt_basis else "total",
         "attributed": path - base,
         "baseline_at": baseline_at,
         "bars": bars,
@@ -945,16 +948,34 @@ def risk_budget_status(
     )
     drawdown = drawdown_state(equity_rows, params)
     # R8 uses the live strategy attribution series, independently of the account equity series.
-    attributed = attributed_drawdown_state(rows, attribution, params)
+    attributed = attributed_drawdown_state(rows, attribution, params, usdt_basis=usdt_only)
     tradable = usdt_drawdown_state(equity_rows, params)
     volatility = realised_vol(equity_rows, params)
     slippage = slippage_bps(trades, params, latest_ms=_latest_ms(rows), books_at=books_by_bar(rows))
     guards = guard_firings(rows, params)
     reasons: dict[str, str] = {}
     notices: list[str] = []  # breaches read at review rather than paged; `daily_alerts` routes them
+    latest_ladder: Mapping[str, Any] = next(
+        (row["risk_ladder"] for row in reversed(rows) if row.get("risk_ladder")), {}
+    )
+    attributed["runtime"] = {key: latest_ladder.get(key) for key in ("scalar", "acting", "drawdown", "grace_cycles")}
+    if attributed["enforced"] and tradable["enforced"]:
+        peak, current = float(tradable["peak"]), float(tradable["equity"])
+        ruler_peak = float(attributed["peak"])
+        ruler_drawdown = float(attributed["value"])
+        tradable["account_peak_ratio_rungs"] = tradable.pop("rungs_in_this_denominator")
+        tradable["r8_constant_peak_sensitivity"] = {
+            name: {
+                "additional_loss_usdt": loss,
+                "usdt_drawdown_at_trigger": (peak - current + loss) / peak,
+            }
+            for name, threshold in (("deescalate", params.deescalate_at), ("rollback", params.rollback_at))
+            for loss in (max(0.0, (threshold + ruler_drawdown) * ruler_peak),)
+        }
     if attributed["enforced"] and attributed["action"]:
         reasons[f"r8-{attributed['action']}"] = (
-            f"归因回撤 {attributed['value']:.1%}（R8 口径），已执行：{attributed['action']}"
+            f"归因回撤 {attributed['value']:.1%}（R8 口径）触线 {attributed['action']}。"
+            f"最近记录的执行系数 {latest_ladder.get('scalar', '未核验')}"
         )
     if drawdown["action"]:
         basis = "USDT 权益" if usdt_only else "权益"

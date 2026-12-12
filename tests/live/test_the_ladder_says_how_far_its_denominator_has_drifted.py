@@ -20,6 +20,7 @@ from typing import Any
 import pytest
 
 from beidou_live.engine import LiveEngine
+from beidou_live.guards import GuardParams
 from beidou_live.risk_budget import RiskBudgetParams, attributed_drawdown_state
 from beidou_live.state import LiveState, StateStore
 
@@ -37,7 +38,9 @@ class _Alerts:
 
 def _engine(tmp_path: Path) -> LiveEngine:
     engine = LiveEngine.__new__(LiveEngine)
-    engine.config = type("C", (), {"portfolio": type("P", (), {"vol_target": 0.60})(), "account_gate": None})()
+    engine.config = type(
+        "C", (), {"portfolio": type("P", (), {"vol_target": 0.60})(), "account_gate": None, "guards": GuardParams()}
+    )()
     engine.store = StateStore(tmp_path)
     engine.state = LiveState()
     engine.alerts = _Alerts()

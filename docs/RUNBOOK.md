@@ -566,3 +566,22 @@ python3 -c "import time,json,urllib.request;s=json.load(urllib.request.urlopen('
 - 2026-09-04 实测（今天的读数见上文《主机时钟漂移》）：偏移 −3,612 s ≈ 整 1 根 bar，对齐误差 12 s，属于可接受状态；循环交易的始终是刚收盘的真实 bar，`cycles.jsonl` 的 `bar` 标注会比 `as_of_ms` 早 1 小时（前者出自本机时钟，后者出自数据），日报按 `as_of_ms` 分桶因而不受影响。
 - **定时数据刷新**：`deploy/run_data.sh` 跑 `data sync` + `data spot` + `data metrics` + `data pool refresh`（`data spot` 2026-09-09 加入，`data metrics` 2026-09-27 加入；每日 01:20，`com.beidou.data.plist`）。2026-09-28 起最后再跑 `pytest -m archive`，失败推送，见「归档专属测试告警」一节。2026-10-02 起第一步是 `live backup`，见「实盘记录备份」一节。`data sync` 同步三类名字：24h 成交额前 2N、`universe.json` 里的池子、上次刷新刚移出的名字。后两类 2026-09-23 加入：此前只看 24h 排名，LSKUSDT 还在池里，K 线却停在 09-18。在此之前研究数据没有任何定时刷新，审计时落后 16 小时且有池成员完全没有本地数据——验证因此跑在「比被验证的书更早结束」的数据上。只读，不碰账户。`data metrics` 不带参数：取快照 store 里的全部币，截到昨天，每个币从自己的水位续传。M-011 每小时拿这份归档和快照比；此前归档只在 09-09 手动灌过一次，停在 09-07，见 RESEARCH_LOG「M-011 读了十九天的 09-07」一节。
 - **定时健康检查**：`deploy/run_check.sh` 跑 `live status --check`、`live verify --check`、`report daily --check` 与 `data pool lag --check`（成员表落后，见上文「成员表落后告警」），失败推送到告警 webhook；`deploy/com.beidou.check.plist` 每小时 :10 触发。**装载它是操作者的动作**（上表命令）；只读，不写交易所。`report daily` 不带 `--date` 时渲染最新一行周期行所在的 UTC 日（`newest_day`），不是主机时钟的今天：00:10Z 那次给前一天定稿，含 23:00 那根 bar；当天的文件从 01:10Z 起才有。所以 `reports/daily/D.json` 最后写于 D+1 日 00:10Z，只差 01:00:2x 才写的归因行（每天 00:00 那次资金费结算）。这条规则生效（合入并快进主 checkout）之前写的归档，最后写于 D 日 23:10Z，缺 23:00 那根（RESEARCH_LOG 2026-09-28「归档日报缺每天 23:00 那根 bar」一节）。`report daily --check` 在 ALERT 且日报自己已推出（或窗口内推过）时以 3 退出（`REPORT_PAGED`），巡检只记一行 `FAIL report (the report paged this itself)`，不再推同一条；别的非零（没推出去、命令崩了）照旧推，这一格是兜底（2026-10-02 操作者裁定，09-30 系统审查 D2 选项 a）。滑点越线只在与噪声可分辨时推送，即 |读数 − 限| > 2 SE；否则进「风险预算提示」，只在日报里读（同日裁定，D2 选项 b2）。
+
+### 主网一次性审批与停机
+
+本机主网进程启动前使用同一组计划中的运行参数加 `--approval-preview`，
+得到候选摘要和合约名单。预览只构造候选，不连接交易所。摘要包含加载的配置、
+运行代码、研究报告、成员数据、逐合约名单、账户 API key 的摘要、本金、各档限额和运行模式。
+主网审批文件在原有 `profile` 下增加 `approval`，填写一次性 `id`、带时区的
+`starts_at` 和 `expires_at`，以及预览返回的 `fingerprint`。账户信息留在本机。
+审批在获得写锁后、启动前消耗。同编号再次使用会失败。撤回或更改文件、超出有效期时，
+执行层拒绝新增和调档。退出或对账使用明确的主网操作参数，先核对已有订单和仓位。
+已有审批缺少以上字段时，需重新核对候选。
+
+`live status --exchange-readback --check` 在 Demo 逐币核对交易所实际档位、账本和有仓档位，
+并检查账户模式、实仓限制以及挂单。定时 Demo 巡检启用该读回。
+交易所权限、读回失败、实仓超限和账本错误均会使相关验收失败。
+UTC 日初使用首两分钟内的 USDT 权益快照，同日重启通过周期记录恢复。
+缺少当日快照时，Demo 暂停新增并保留只减仓路径。
+Paper 存档若早于收入事件持久化，需要有历史对账证据的独立迁移，
+或用新观察轮建立完整账本。旧轮的数据保留供审计。

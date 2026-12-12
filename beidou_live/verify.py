@@ -325,6 +325,7 @@ async def verify_live_targets(
     reference_symbols: Sequence[str] | None = None,
     fetch_lag: float | None = None,
     previous_contributions: Mapping[str, Mapping[str, float]] | None = None,
+    recorded_model_targets: Mapping[str, float] | None = None,
 ) -> dict[str, Any]:
     """``reference_symbols``: the cross-sectional population the cycle declared (P1-01 / DL-Q1).
 
@@ -341,10 +342,13 @@ async def verify_live_targets(
         funding_history=inputs.funding_history,
         reference_symbols=reference_symbols,
     )
-    return {
-        "inputs": inputs.to_dict(),
-        **compare_targets(targets, state, tolerance, recorded_as_of_ms, fetch_lag=fetch_lag),
-    }
+    result = compare_targets(targets, state, tolerance, recorded_as_of_ms, fetch_lag=fetch_lag)
+    model_diff = None
+    if recorded_model_targets is not None:
+        model_diff = max(_diff(recorded_model_targets, targets.weights).values(), default=0.0)
+        if not model_diff <= tolerance:
+            result.update(ok=False, note=f"复算模型目标不一致，最大差 {model_diff:.12g}")
+    return {"inputs": inputs.to_dict(), "max_model_target_diff": model_diff, **result}
 
 
 __all__ = [

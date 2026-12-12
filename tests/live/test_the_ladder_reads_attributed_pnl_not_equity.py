@@ -21,6 +21,7 @@ import yaml
 
 from beidou_governance.policy import Policy
 from beidou_live.engine import AccountGate, LiveEngine
+from beidou_live.guards import GuardParams
 from beidou_live.risk_budget import RiskBudgetParams, attributed_drawdown_state
 from beidou_live.state import LiveState, StateStore
 
@@ -41,7 +42,13 @@ class _Alerts:
 def _engine(tmp_path: Path, *, vol_target: float = 0.175, account_gate: AccountGate | None = None) -> LiveEngine:
     engine = LiveEngine.__new__(LiveEngine)
     engine.config = type(
-        "C", (), {"portfolio": type("P", (), {"vol_target": vol_target})(), "account_gate": account_gate}
+        "C",
+        (),
+        {
+            "portfolio": type("P", (), {"vol_target": vol_target})(),
+            "account_gate": account_gate,
+            "guards": GuardParams(),
+        },
     )()
     engine.store = StateStore(tmp_path)
     engine.state = LiveState()

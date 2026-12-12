@@ -12,6 +12,7 @@ account's equity and positions.
 
 from __future__ import annotations
 
+import json
 import os
 import tarfile
 from datetime import UTC, datetime
@@ -40,12 +41,32 @@ def write_backup(source: Path, target: Path, keep: int = BACKUP_KEEP, *, now: da
     target.chmod(0o700)
     name = f"live-{(now or datetime.now(UTC)):%Y%m%dT%H%M%SZ}.tar.gz"
     staging = target / f".{name}.partial"
+    identity = {
+        file.name: (file.stat().st_size, file.stat().st_mtime_ns) for file in source.iterdir() if file.is_file()
+    }
     try:
         with (
             os.fdopen(os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as raw,
             tarfile.open(fileobj=raw, mode="w:gz") as archive,
         ):
             archive.add(source, arcname="live")
+        after = {
+            file.name: (file.stat().st_size, file.stat().st_mtime_ns) for file in source.iterdir() if file.is_file()
+        }
+        if identity != after:
+            raise BackupRefused("live state changed while the archive was being made")
+        with tarfile.open(staging, "r:gz") as archive:
+            if not {"live/cycles.jsonl", "live/state.json"} <= set(archive.getnames()):
+                raise BackupRefused("archive is missing the cycle ledger or state")
+            state_file = archive.extractfile("live/state.json")
+            cycle_file = archive.extractfile("live/cycles.jsonl")
+            if state_file is None or cycle_file is None:
+                raise BackupRefused("archive state or cycle ledger is unreadable")
+            bar = json.load(state_file).get("last_bar_ms")
+            if bar is not None and not any(
+                json.loads(line).get("bar_open_ms") == bar for line in cycle_file if line.strip()
+            ):
+                raise BackupRefused("archive state refers to a cycle absent from its ledger")
         staging.replace(target / name)
     finally:
         staging.unlink(missing_ok=True)

@@ -72,6 +72,7 @@ def _healthy_shadow(cycles: int = SOAK_CYCLES, *, end: datetime = NOW) -> list[d
             "bar_open_ms": int((end - timedelta(hours=cycles - i)).timestamp() * 1000),
             "construction": "aaaa",
             "registry": SOAKED,
+            "universe": ["BTCUSDT"],
             "phase": "OK",
         }
         for i in range(cycles)

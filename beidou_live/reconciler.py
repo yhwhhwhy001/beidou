@@ -23,6 +23,11 @@ class Snapshot:
     def equity(self) -> float:
         return self.account.equity
 
+    def positions_agree(self) -> bool:
+        return {s: p.qty for s, p in self.account.positions.items() if p.qty} == {
+            s: p.qty for s, p in (self.positions | self.foreign_positions).items() if p.qty
+        }
+
     def weights(self) -> dict[str, float]:
         if self.account.equity <= 0:
             return {}

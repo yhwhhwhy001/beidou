@@ -26,6 +26,9 @@ class Place(Protocol):
 def matches_ack(row: Mapping[str, Any], ack: OrderAck) -> bool:
     return (
         row.get("client_order_id") == ack.client_order_id
+        and row.get("symbol") == ack.symbol
+        and row.get("side") == ack.side.value
+        and row.get("reduce_only") is ack.reduce_only
         and row.get("order_id") == ack.order_id
         and row.get("venue_status") == ack.status
         and row.get("executed_qty") == str(ack.executed_qty)
@@ -87,7 +90,7 @@ class DemoOrders:
         )
         if not account.can_trade or open_orders or has_conditions:
             raise DemoReconciliationRequired("Demo recovery requires a readable account and empty order books")
-        if account.positions and {s: p.qty for s, p in account.positions.items() if p.qty} != {
+        if {s: p.qty for s, p in account.positions.items() if p.qty} != {
             s: p.qty for s, p in positions.items() if p.qty
         }:
             raise DemoReconciliationRequired("Demo account and position endpoints disagree")

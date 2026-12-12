@@ -14,7 +14,9 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from beidou_live.state import StateStore
+import pytest
+
+from beidou_live.state import StateStore, StateUnreadable
 
 
 def _rows(store: StateStore) -> list[dict[str, object]]:
@@ -74,16 +76,18 @@ def test_a_ledger_that_grew_without_a_row_boundary_is_re_read(tmp_path: Path) ->
     torn = json.dumps({"bar_open_ms": 1}) + "\n" + '{"bar_open_ms": 2, "hal'
     store.cycles_path.write_text(torn, encoding="utf-8")
 
-    rows = _rows(store)
-
-    assert [row["bar_open_ms"] for row in rows] == [1], "the half row is skipped, the whole one survives"
+    with pytest.raises(StateUnreadable, match="line 2"):
+        _rows(store)
+    with pytest.raises(StateUnreadable, match="incomplete record"):
+        store.append_cycle({"bar_open_ms": 3})
 
 
 def test_the_completion_of_a_torn_row_is_picked_up(tmp_path: Path) -> None:
     """And once the writer finishes the line, the row appears - no stale cache holding the old answer."""
     store = StateStore(tmp_path / "live")
     store.cycles_path.write_text(json.dumps({"bar_open_ms": 1}) + "\n" + '{"bar_open_ms": 2, "hal', encoding="utf-8")
-    assert len(_rows(store)) == 1
+    with pytest.raises(StateUnreadable, match="line 2"):
+        _rows(store)
 
     store.cycles_path.write_text(
         json.dumps({"bar_open_ms": 1}) + "\n" + json.dumps({"bar_open_ms": 2}) + "\n", encoding="utf-8"

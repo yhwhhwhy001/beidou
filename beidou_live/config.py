@@ -447,7 +447,10 @@ def build_market_data(profile: dict[str, Any], *, replay_close_ms: int | None = 
 
 def mainnet_release(profile: Mapping[str, Any], profile_path: str, *, flag: bool) -> MainnetRelease:
     """What this command brings to the guard's mainnet question; the guard alone decides (MAINNET_READINESS §4.2)."""
-    return MainnetRelease(profile_path=str(profile_path), profile_label=str(profile.get("profile", "")), flag=flag)
+    label = str(profile.get("profile", ""))
+    return MainnetRelease(
+        profile_path=str(Path(profile_path).resolve()) if flag else profile_path, profile_label=label, flag=flag
+    )
 
 
 def build_venue(

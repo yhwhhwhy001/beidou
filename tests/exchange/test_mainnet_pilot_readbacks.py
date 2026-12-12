@@ -14,7 +14,11 @@ from tests.exchange.test_mainnet_needs_all_three_conditions import MAINNET, _rel
 
 async def test_mainnet_leverage_and_all_algo_orders_use_the_documented_signed_gets(tmp_path: Path) -> None:
     paths: list[str] = []
-    ordinary = [{"symbol": "BTCUSDT", "leverage": 5}, {"symbol": "ETHUSDT", "leverage": 3}]
+    ordinary = [
+        {"symbol": "BTCUSDT", "leverage": 5},
+        {"symbol": "ETHUSDT", "leverage": 3},
+        {"symbol": "UNSET", "leverage": 0},
+    ]
     prior_algo_reads = 0
 
     def handler(request: httpx.Request) -> httpx.Response:

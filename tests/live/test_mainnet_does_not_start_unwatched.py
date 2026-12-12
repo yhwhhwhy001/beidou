@@ -20,7 +20,7 @@ from beidou_live.deadman import LOOP_URL_ENV, MAINNET_URL_ENV, loop_url, mainnet
 from beidou_live.mainnet_execution import PLANNED_GROSS_ENV
 from beidou_live.state import StateStore
 
-WATCHED = ("https://hooks.example/one", "https://hooks.example/two")
+WATCHED = ("https://hooks.example/one", "https://other-provider.example/two")
 
 
 def test_two_channels_and_a_dead_man_may_start() -> None:
@@ -120,6 +120,7 @@ def test_one_alert_is_admitted_only_in_the_foreground_trial(
     flags = ["--attended-pilot", "--cycles", "1"] if attended else []
     result = CliRunner().invoke(live_run, [*MAINNET_ARGS, *flags])
     if message is None:
-        assert isinstance(result.exception, ReachedMarket), result.output
+        assert result.exit_code == 1 and ("sign-off" in result.output or "mainnet release" in result.output)
+        assert not isinstance(result.exception, ReachedMarket)
     else:
         assert result.exit_code == 1 and message in result.output

@@ -157,7 +157,7 @@ def test_the_status_check_is_given_the_threshold_and_verify_is_not(tmp_path: Pat
 
     assert result.returncode == 0, result.stderr
     assert result.stdout.splitlines() == [
-        f"live status --check --max-age-seconds {_threshold()}",
+        f"live status --check --max-age-seconds {_threshold()} --exchange-readback",
         "live verify --check",
     ]
 

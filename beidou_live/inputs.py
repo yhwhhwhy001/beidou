@@ -11,8 +11,10 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
+from beidou_alpha.panel import interval_seconds
 from beidou_live.bar_sanity import check_bars
 from beidou_live.ports import MarketData, SignalModel
 
@@ -68,12 +70,36 @@ class ModelInputs:
         }
 
 
+def _bar_times(frame: pd.DataFrame) -> np.ndarray:
+    if "open_time" in frame:
+        return frame["open_time"].to_numpy(dtype="int64")
+    if isinstance(frame.index, pd.DatetimeIndex):
+        return frame.index.to_numpy(dtype="datetime64[ms]").astype("int64")
+    return np.array([], dtype="int64")
+
+
+def valid_closed_bars(bars: Mapping[str, pd.DataFrame], interval: str) -> dict[str, pd.DataFrame]:
+    step = interval_seconds(interval) * 1000
+    times = {symbol: _bar_times(frame) for symbol, frame in bars.items() if frame is not None and len(frame) >= 2}
+    latest = max((int(t[-1]) for t in times.values() if len(t)), default=None)
+    return {
+        symbol: bars[symbol]
+        for symbol, t in times.items()
+        if len(t)
+        and t[-1] == latest
+        and np.all(np.diff(t) == step)
+        and {"open", "close"} <= set(bars[symbol])
+        and np.isfinite(bars[symbol][["open", "close"]].to_numpy(dtype=float)).all()
+        and (bars[symbol][["open", "close"]] > 0).all().all()
+    }
+
+
 async def model_inputs(
     market: MarketData, model: SignalModel, symbols: Sequence[str], interval: str, history_bars: int
 ) -> ModelInputs:
     """Fetch the cycle's inputs.  Funding history is fetched only when the model consumes it (KILL-027)."""
     bars = await market.closed_bars(symbols, interval, history_bars)
-    usable = {symbol: frame for symbol, frame in bars.items() if frame is not None and len(frame) >= 2}
+    usable = valid_closed_bars(bars, interval)
     dropped = [symbol for symbol in symbols if symbol not in usable]
     if not usable:
         raise RuntimeError("no closed bars returned for the universe")
@@ -82,6 +108,19 @@ async def model_inputs(
     if bool(getattr(model, "needs_funding", False)):
         starts = [start for start in (first_open_ms(frame) for frame in usable.values()) if start is not None]
         history = await market.funding_history(list(usable), min(starts) if starts else 0)
+        for symbol in tuple(usable):
+            series = history.get(symbol)
+            if (
+                series is None
+                or series.empty
+                or not np.isfinite(series.to_numpy(dtype=float)).all()
+                or (_bar_times(usable[symbol])[-1] - int(series.index[-1].timestamp() * 1000) >= 8 * 3_600_000)
+            ):
+                del usable[symbol]
+                dropped.append(symbol)
+        if not usable:
+            raise RuntimeError("no contract has usable bars and recent settled funding")
+        history = {symbol: history[symbol] for symbol in usable}
     sanity = check_bars(usable, interval)  # alert only, never raises (see its module docstring)
     return ModelInputs(bars=usable, funding=dict(funding), funding_history=history, dropped=dropped, sanity=sanity)
 

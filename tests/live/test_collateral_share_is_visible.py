@@ -55,6 +55,7 @@ def test_the_venue_reads_the_usdt_balance_out_of_the_assets_array() -> None:
 
     payload = {
         "totalMarginBalance": "10000.0",
+        "canTrade": True,
         "totalWalletBalance": "9800.0",
         "availableBalance": "9000.0",
         "totalInitialMargin": "500.0",
@@ -77,6 +78,7 @@ def test_an_account_payload_without_assets_reports_none_not_zero() -> None:
 
     payload = {
         "totalMarginBalance": "10000.0",
+        "canTrade": True,
         "totalWalletBalance": "9800.0",
         "availableBalance": "9000.0",
         "totalInitialMargin": "500.0",

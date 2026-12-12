@@ -64,9 +64,9 @@ from beidou_governance.verdicts import record as record_verdict
 from beidou_governance.verdicts import review as review_verdict
 from beidou_governance.verdicts import since as verdicts_since
 from beidou_live.composition import build_model
-from beidou_live.config import registry_dataset_problems, registry_evidence_problems, store_directory
-from beidou_live.construction import CONSTRUCTION_ALIASES
-from beidou_live.engine import registry_digest
+from beidou_live.config import live_config, registry_dataset_problems, registry_evidence_problems, store_directory
+from beidou_live.construction import CONSTRUCTION_ALIASES, runtime_source_digest
+from beidou_live.engine import construction_fingerprint, registry_digest
 from beidou_shared.config import load_yaml
 
 REGISTRY = "config/alpha_registry.yaml"
@@ -363,6 +363,8 @@ def _admission(
     a proposal moving 0.9 of the book to an unproven sleeve was accepted against a cap of 1/3.
     """
     after = parse_registry(yaml.safe_load(proposed))
+    payload = load_yaml(profile)
+    construction = construction_fingerprint(live_config(payload, after.universe, after, dry_run=True))
     return admit(
         parse_registry(load_yaml(registry_path)),
         after,
@@ -373,7 +375,9 @@ def _admission(
         # K-EX14's clock reads the canonical construction, not the raw digest: three of the raw
         # changes since 09-04 altered no behaviour and were declared equivalent here on the read side.
         aliases=CONSTRUCTION_ALIASES,
-        registry=_soaked_as(after, load_yaml(profile)),
+        registry=_soaked_as(after, payload),
+        expected_construction=construction["digest"],
+        expected_build=runtime_source_digest(),
     )
 
 

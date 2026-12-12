@@ -9,7 +9,13 @@ from collections.abc import Sequence
 import httpx
 import pandas as pd
 
-from beidou_data.binance_public import DEFAULT_BASE_URL, AsyncPublicClient, drop_unclosed, klines_to_frame
+from beidou_data.binance_public import (
+    DEFAULT_BASE_URL,
+    MAX_FUNDING_LIMIT,
+    AsyncPublicClient,
+    drop_unclosed,
+    klines_to_frame,
+)
 from beidou_shared.async_reads import gather_reads
 
 logger = logging.getLogger(__name__)
@@ -67,7 +73,11 @@ class PublicMarketData:
                 # engine's `_hold_dropped` flattens or holds it and pages.  A 429/418, a 5xx that outlived
                 # the retries, a transport error - those are about the path, not the symbol, and still
                 # fail the cycle.
-                if exc.response.status_code != 400:
+                try:
+                    body = exc.response.json()
+                except ValueError:
+                    body = {}
+                if exc.response.status_code != 400 or not isinstance(body, dict) or str(body.get("code")) != "-1121":
                     raise
                 logger.warning(
                     "klines for %s answered HTTP 400 (%s); no bars this cycle", symbol, exc.response.text[:200]
@@ -100,11 +110,27 @@ class PublicMarketData:
 
     async def _funding_one(self, symbol: str, start_ms: int) -> tuple[str, pd.Series]:
         async with self._semaphore:
-            if self._replay_close_ms is None:
-                frame = await self._client.funding_rate(symbol, start_ms)
+            cursor = start_ms
+            pages = []
+            for _ in range(10):
+                if self._replay_close_ms is None:
+                    page = await self._client.funding_rate(symbol, cursor)
+                else:
+                    page = await self._client.funding_rate(symbol, cursor, end_ms=self._replay_close_ms)
+                pages.append(page)
+                if len(page) < MAX_FUNDING_LIMIT:
+                    break
+                next_cursor = int(page["funding_time"].max()) + 1
+                if next_cursor <= cursor:
+                    raise RuntimeError(f"{symbol}: funding history pagination did not advance")
+                cursor = next_cursor
+                if self._replay_close_ms is not None and cursor > self._replay_close_ms:
+                    break
             else:
-                frame = await self._client.funding_rate(symbol, start_ms, end_ms=self._replay_close_ms)
-                frame = frame[frame["funding_time"] <= self._replay_close_ms]
+                raise RuntimeError(f"{symbol}: funding history exceeded page budget")
+        frame = pd.concat(pages, ignore_index=True).drop_duplicates(subset=["funding_time"], keep="last")
+        if self._replay_close_ms is not None:
+            frame = frame[frame["funding_time"] <= self._replay_close_ms]
         return symbol, funding_series(frame)
 
     async def funding_history(self, symbols: Sequence[str], start_ms: int) -> dict[str, pd.Series]:
