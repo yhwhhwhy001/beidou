@@ -37,6 +37,7 @@ from beidou_live.account_shape import margin_mode_problems
 from beidou_live.alerts import WebhookAlerts
 from beidou_live.attribution import attribute, external_flows, summarize_income
 from beidou_live.construction import CONSTRUCTION_PAYLOAD_VERSION
+from beidou_live.demo_recovery import DemoOrders, DemoReconciliationRequired, matches_ack
 from beidou_live.execution import ExecutionReport, execute_order, execution_status
 from beidou_live.exits import ExitOverlay
 from beidou_live.guards import GuardDecision, GuardParams, describe_guard_reason, evaluate_guards
@@ -90,6 +91,7 @@ MAX_HISTORY_BARS = 1500
 # must exceed the slowest publication; ten minutes is over twice the looser bound.  That the delay is
 # the cause is inferred - no keyed `incomeType=FUNDING_FEE` reconciliation has confirmed it yet.
 FUNDING_SETTLE_LAG_MS = 10 * 60 * 1000
+METRICS_POLL_SECONDS = 10.0
 
 
 class StopRequested:
@@ -315,6 +317,7 @@ class LiveEngine:
         metrics_store: Any = None,
         spot_verification: Verification | None = None,
         record_metrics: bool = True,
+        journal_demo_orders: bool = False,
         deadman_url: str = "",
         dropped_after: int | None = None,
         order_concurrency: int = 1,
@@ -371,6 +374,7 @@ class LiveEngine:
         # and the exemption is explicit at the call site, rather than the store guessing which
         # caller it has.
         self.state: LiveState = store.load() if state is None else state
+        self.demo_orders = DemoOrders(venue, store, self.state) if journal_demo_orders else None
         if self.state.cycles > 0:  # M-004: this process is a restart, not a first start
             self.state.restarts = self.state.restarts + 1
             self.state.restarted_at = utc_now_iso()
@@ -484,7 +488,13 @@ class LiveEngine:
             return {"stored": {}, "reason": "market feed exposes no client"}
         from beidou_data.metrics_snapshot import snapshot_metrics
 
-        return await snapshot_metrics(client, self.metrics_store, self.managed_symbols())
+        # Observation is best effort and runs after the order path has finished.
+        with checked_submission(None), read_budget(None), read_budget(METRICS_POLL_SECONDS):
+            try:
+                async with asyncio.timeout(METRICS_POLL_SECONDS):
+                    return await snapshot_metrics(client, self.metrics_store, self.managed_symbols())
+            except TimeoutError:
+                return {"stored": {}, "reason": "metrics poll deadline exceeded"}
 
     def managed_symbols(self) -> list[str]:
         """The universe plus symbols that left it but still hold a position (D-014: exits follow positions)."""
@@ -595,6 +605,9 @@ class LiveEngine:
         first_gated_start = gate is not None and self.state.cycles == 0 and self.state.venue_host is None
         limits = self.config.mainnet_limits
         pilot_started = self.venue_now_ms() if limits is not None and first_gated_start else None
+        if self.demo_orders is not None:
+            # Read outstanding orders before startup is allowed to cancel any.
+            await self.demo_orders.recover()
         snapshot = await startup_reconcile(
             self.venue,
             self.managed_symbols(),
@@ -912,6 +925,11 @@ class LiveEngine:
                     **decided,
                     "timing": partial.get("timing", {}),
                     "network": partial.get("network", []),
+                    "rebalance_status": (
+                        "unknown"
+                        if self.state.demo_order_intents or self.state.mainnet_order_intent
+                        else partial.get("rebalance_status", "incomplete")
+                    ),
                     **({"skipped": partial.get("skipped", [])} if self.config.mainnet_limits is not None else {}),
                     **({"pilot_readback": partial["pilot_readback"]} if "pilot_readback" in partial else {}),
                     **({"batch_budget": partial["batch_budget"]} if "batch_budget" in partial else {}),
@@ -972,6 +990,10 @@ class LiveEngine:
         self._check_cycle_time(bar_open_ms)
         if config.mainnet_limits is not None:
             await self._recover_mainnet_order()
+        if self.demo_orders is not None:
+            self._cycle_record["timing"]["phase"] = "order_recovery"
+            await self.demo_orders.recover()
+        self._cycle_record["timing"]["phase"] = "universe"
         universe_update = await self._maybe_refresh_universe(bar_open_ms)
         self._cycle_record["universe_update"] = universe_update
         managed = self.managed_symbols()
@@ -1016,6 +1038,12 @@ class LiveEngine:
         ladder = await self._risk_ladder(bar_open_ms)
         self._cycle_record["risk_ladder"] = ladder
         timing["phase"] = "model"
+        verification_inputs = {
+            "universe": list(self.universe),
+            "leaving": [symbol for symbol in managed if symbol not in self.universe],
+            "previous": self.state.last_contributions,
+            "stopped_books": sorted(self.state.stopped_books),
+        }
         targets = self.model.targets(
             usable,
             inputs.funding,
@@ -1097,9 +1125,6 @@ class LiveEngine:
             params=config.guards,
             usdt_equity=snapshot.account.usdt_equity,
         )
-        # DL-Q6: record what this loop could read, at the instant it decided.  Best-effort by
-        # contract - collecting data may never be the reason a book stops trading.
-        metrics_snapshot = await self._snapshot_metrics()
         record: dict[str, Any] = {
             **self._cycle_record,
             "bar_open_ms": bar_open_ms,
@@ -1119,6 +1144,12 @@ class LiveEngine:
             # what the parser already reads off `positionRisk`.
             "unrealized": sum(position.unrealized_pnl for position in snapshot.positions.values()),
             "gross_before": snapshot.gross_notional(),
+            "positions_before": {
+                symbol: {"qty": position.qty, "mark": position.mark_price, "notional": position.notional}
+                for symbol, position in snapshot.positions.items()
+            },
+            "verification_inputs": verification_inputs,
+            "rebalance_status": "incomplete",
             # M-007 is about the standing book, not about what one cycle's orders ask for: record the
             # initial margin the positions already consume so the daily report can read a real series.
             "margin_usage": snapshot.margin_usage(self.state.leverage_set, config.leverage),
@@ -1183,7 +1214,6 @@ class LiveEngine:
             # account event, and D-014's "leave them alone" is about not TRADING them, not about not
             # looking at them.  They have no `asset_vol`, which is why the view counts what it cannot
             # measure separately from what the venue says is out of reach.
-            "metrics_snapshot": metrics_snapshot,
             "min_liq_distance": liquidation_view(
                 positions=[*snapshot.positions.values(), *snapshot.foreign_positions.values()],
                 daily_vol=daily_vol_from_annual(dict(getattr(targets, "asset_vol", {}) or {})),
@@ -1221,6 +1251,8 @@ class LiveEngine:
             self._check_mainnet_pilot_completion(record)
             if config.mainnet_attended:
                 raise MainnetExecutionBlocked("attended pilot skipped the scheduled rebalance")
+            record["rebalance_status"] = "guard_skip"
+            record["metrics_snapshot"] = await self._snapshot_metrics()
             self._finish_cycle(
                 record, targets.contributions, getattr(targets, "book_weights", None), latest_closes(usable)
             )
@@ -1228,6 +1260,11 @@ class LiveEngine:
         self._check_cycle_time(bar_open_ms)
         timing["phase"] = "plan_and_execute"
         timing["plan_ready_ms"] = self.clock.now_ms()
+        if not config.dry_run and self.state.pending_pool_leverage:
+            names = [symbol for symbol in self.state.pending_pool_leverage if symbol in self.universe]
+            if names:
+                await self._ensure_leverage(names)
+            self.state.pending_pool_leverage = []
         liquidity = self._liquidity(usable) if config.rebalance.max_participation > 0 else None
         decision_closes = latest_closes(usable)
         orders, skipped = plan_rebalance(
@@ -1261,7 +1298,10 @@ class LiveEngine:
             record["margin"] = margin
             skipped.extend(margin.get("dropped", []))
         record["skipped"] = skipped
-        reports = await self._execute_orders(orders, record, bar_open_ms=bar_open_ms, decision_closes=decision_closes)
+        reports = await self._execute_orders(
+            orders, record, bar_open_ms=bar_open_ms, decision_closes=decision_closes, snapshot=snapshot
+        )
+        record["rebalance_status"] = "unknown" if any(r.status == "UNKNOWN" for r in reports) else "completed"
         if config.mainnet_attended:
             await self._readback_attended_pilot(record)
         elif (
@@ -1279,6 +1319,7 @@ class LiveEngine:
             # 90 s.  Not in `_finish_cycle`, which a guard-skipped cycle also reaches: nothing traded or
             # exited there, so it is not the OK the service is being told about.
             record["deadman"] = await deadman.ping(self.deadman_url)
+        record["metrics_snapshot"] = await self._snapshot_metrics()
         self._finish_cycle(record, targets.contributions, getattr(targets, "book_weights", None), latest_closes(usable))
         return record
 
@@ -1470,15 +1511,7 @@ class LiveEngine:
         return intent.agrees_with(ack, position.qty if position else 0.0)
 
     def _mainnet_order_logged(self, ack: OrderAck) -> bool:
-        return any(
-            row.get("client_order_id") == ack.client_order_id
-            and row.get("order_id") == ack.order_id
-            and row.get("venue_status") == ack.status
-            and row.get("executed_qty") == str(ack.executed_qty)
-            and row.get("avg_price") == ack.avg_price
-            and row.get("status") != "UNKNOWN"
-            for row in reversed(self.store.read_jsonl(self.store.trades_path))
-        )
+        return any(matches_ack(row, ack) for row in reversed(self.store.read_jsonl(self.store.trades_path)))
 
     def _clear_mainnet_intent(self) -> None:
         pending = self.state.mainnet_order_intent
@@ -1728,6 +1761,7 @@ class LiveEngine:
         *,
         bar_open_ms: int,
         decision_closes: Mapping[str, float],
+        snapshot: Snapshot | None = None,
     ) -> list[ExecutionReport]:
         """Send this bar's orders.  ``order_concurrency`` 1 is the serial loop this has always been.
 
@@ -1770,9 +1804,48 @@ class LiveEngine:
             return await self._execute_mainnet_orders(
                 orders, record, bar_open_ms=bar_open_ms, decision_closes=decision_closes
             )
-        if self.order_concurrency <= 1 or len(orders) < 2:
-            reports: list[ExecutionReport] = []
+        if self.demo_orders is not None:
+            assert snapshot is not None
+            reports = []
             failure: Exception | None = None
+            for order in orders:
+                if not order.reduce_only and self.state.demo_order_intents:
+                    break
+                held = snapshot.positions.get(order.symbol)
+                rules = self.rules[order.symbol]
+                intent = MainnetOrderIntent(
+                    order.symbol,
+                    order.client_order_id,
+                    order.side.value,
+                    str(order.quantity),
+                    str(amount(held.qty if held else 0)),
+                    str(rules.step_size),
+                    order.reduce_only,
+                    bar_open_ms,
+                    decision_closes.get(order.symbol),
+                )
+                try:
+                    report = await self.demo_orders.submit(intent, order, self._place)
+                except Exception as exc:
+                    failure = failure or exc
+                    continue
+                if (
+                    report.ack is not None
+                    and order.client_order_id not in self.state.demo_order_intents
+                    and self._mainnet_order_logged(report.ack)
+                ):
+                    continue
+                self._record_fill(report, record, bar_open_ms=bar_open_ms, decision_closes=decision_closes)
+                self.demo_orders.settle(intent, report)
+                reports.append(report)
+            if self.state.demo_order_intents:
+                raise DemoReconciliationRequired("Demo has an unresolved order; verify exchange positions and orders")
+            if failure is not None:
+                raise failure
+            return reports
+        if self.order_concurrency <= 1 or len(orders) < 2:
+            reports = []
+            failure = None
             for order in orders:
                 try:
                     report = await self._place(order)
@@ -2064,7 +2137,7 @@ class LiveEngine:
         self.state.universe_day = day
         self.state.leaving = list(dict.fromkeys([*self.state.leaving, *left]))
         if entered and not self.config.dry_run:
-            await self._ensure_leverage(entered)
+            self.state.pending_pool_leverage = list(dict.fromkeys([*self.state.pending_pool_leverage, *entered]))
         if self.universe_sink is not None:
             try:
                 self.universe_sink(update)

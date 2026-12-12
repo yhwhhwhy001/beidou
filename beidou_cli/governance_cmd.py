@@ -41,7 +41,7 @@ from beidou_governance.canary import evaluate as evaluate_canary
 from beidou_governance.family_gate import VERDICT_KIND, refusals, set_aside, spelled
 from beidou_governance.family_gate import failures as gate_failures
 from beidou_governance.family_gate import recheck as recheck_gate
-from beidou_governance.lifecycle import Book, Facts, State
+from beidou_governance.lifecycle import Book, Event, Facts, State
 from beidou_governance.lifecycle import apply as apply_event
 from beidou_governance.policy import Policy
 from beidou_governance.promote import apply as apply_transaction
@@ -966,6 +966,13 @@ def _fold(book: Book, strategy: str, event: Derived, passes: bool, policy: Polic
     candidate = book.candidates[strategy]
     if not _after(event.at, candidate.folded_through):
         return book, f"already folded (watermark {candidate.folded_through})"
+    if event.event is Event.PNL_STOP and event.operating_book is not None:
+        operating_stage = State.MAIN if event.operating_book == "main" else State.PROBE
+        if candidate.state is not operating_stage:
+            return (
+                book,
+                f"(not counted) recorded {operating_stage.value} book, governance state {candidate.state.value}",
+            )
     book, decision = apply_event(book, strategy, event.event, Facts(family_gate_still_passes=passes), policy)
     updated = replace(book.candidates[strategy], folded_through=event.at)
     book = replace(book, candidates={**book.candidates, strategy: updated})

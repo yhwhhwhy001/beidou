@@ -95,6 +95,7 @@ from beidou_live.verify import (
     last_recorded_governance_digest,
     last_recorded_registry_digest,
     last_scored_cycle,
+    replay_cycle_state,
     verify_live_targets,
 )
 from beidou_shared.config import env_secret
@@ -491,6 +492,7 @@ def live_run(
                 spot_verification=read_spot_verification(data_root),
                 # Read always, write only from demo's account process; see `trades_the_account` and `writes_the_data_root`.
                 record_metrics=writes_data,
+                journal_demo_orders=trades and gate is None,
                 deadman_url=deadman_url,
             )
             leverage = config.leverage_mode if config.leverage_mode != "fixed" else str(config.leverage)
@@ -678,6 +680,8 @@ def live_status(
     interval = str((payload.get("market_data", {}) or {}).get("interval", "1h"))
     threshold = max_age_seconds if max_age_seconds is not None else 2.0 * interval_seconds(interval)
     problems: list[str] = []
+    if state.demo_order_intents:
+        problems.append(f"Demo 有 {len(state.demo_order_intents)} 笔待核对订单，暂停增加敞口")
     skew = clock_skew_seconds(
         str((payload.get("market_data", {}) or {}).get("rest_url", DEFAULT_BASE_URL)),
         trust_env=http_trust_env((payload.get("market_data", {}) or {}).get("trust_env", True)),
@@ -819,16 +823,22 @@ def live_verify(profile: str, paper: bool, tolerance: float, check: bool, data_r
     model, registry = build_model_from_profile(payload)
     store = _store_for(payload, paper)
     state = store.load()
-    if state.last_bar_ms is None:
+    bar_ms = state.last_bar_ms
+    if bar_ms is None:
         raise click.ClickException("state.json 里还没有任何已完成的周期")
-    if state.stopped_books:
-        model = model.without_books(list(state.stopped_books))
+    scored_cycle = last_scored_cycle(store, bar_ms=bar_ms)
+    if scored_cycle is None:
+        raise click.ClickException("复算无法验证：找不到与 state.json 对应的成功周期")
+    state, replay = replay_cycle_state(state, scored_cycle)
+    if replay["stopped_books"]:
+        model = model.without_books(list(replay["stopped_books"]))
+    if scored_cycle.get("verification_inputs") is not None and scored_cycle.get("registry") != registry_digest(model):
+        raise click.ClickException("复算无法验证：当前策略摘要与成功周期记录不一致")
     universe = list(dict.fromkeys([*state.universe, *state.leaving])) or resolve_universe(payload, None, data_root)
     config = live_config(payload, universe, registry, dry_run=True)
-    scored_cycle = last_scored_cycle(store, bar_ms=state.last_bar_ms)
-    recorded_as_of = (scored_cycle or {}).get("as_of_ms")
+    recorded_as_of = scored_cycle.get("as_of_ms")
     recorded_as_of_ms = int(recorded_as_of) if isinstance(recorded_as_of, int | float) else None
-    source_bar_ms = state.last_bar_ms if recorded_as_of_ms is None else recorded_as_of_ms
+    source_bar_ms = bar_ms if recorded_as_of_ms is None else recorded_as_of_ms
     market = build_market_data(payload, replay_close_ms=source_bar_ms + config.interval_ms)
 
     async def main() -> dict[str, Any]:
@@ -849,6 +859,7 @@ def live_verify(profile: str, paper: bool, tolerance: float, check: bool, data_r
                 # P1-01: rank against the names the cycle itself declared (state.universe), not
                 # against `universe`, which adds the `leaving` symbols this reproduction fetches.
                 reference_symbols=list(state.universe) or universe,
+                previous_contributions=replay["previous"],
             )
         finally:
             await market.aclose()

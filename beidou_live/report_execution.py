@@ -33,7 +33,6 @@ from beidou_live.risk_budget import (
     slippage_bps,
 )
 from beidou_live.scheduler import ALREADY_REBALANCED_REASON, MISSED_REBALANCE_REASON, NO_WAKE_REASONS
-from beidou_live.soak import _decided
 from beidou_live.state import StateStore
 from beidou_shared.config import load_yaml
 
@@ -179,6 +178,7 @@ def _restart_cost_lines(block: Mapping[str, Any]) -> dict[str, Any]:
         # a restart or a backoff and is read in the deploy log, a failed bar is a request that did not
         # come back and is read on the path to the venue.
         "of_which_cycles_failed": block.get("failed_bars", 0),
+        "unknown_rebalance_bars": block.get("unknown_rebalance_bars", 0),
         "late_cycle_share": (
             "无可判周期（没有周期记下它当时的窗口）"
             if share is None
@@ -270,6 +270,7 @@ def restart_cost(
     # restart that found the book already set), and the difference is what is owed.
     lost: set[int] = set()
     reached: set[int] = set()
+    unknown: set[int] = set()
     # The bar each charging skip row names, settled against the failed bars at the end.  Until
     # 2026-09-24 a skip row's bar went into `reached` as it was read, so a restart that found a bar a
     # failed cycle had already lost took the charge over: restart #56 turned the 16:01Z proxy 503 on
@@ -315,17 +316,18 @@ def restart_cost(
         # falls back to the widest the engine allowed that day, for rows written before it did.
         if isinstance(window := row.get("window_seconds"), int | float):
             windows.append(float(window))
-        # A cycle can fail AFTER placing orders - `run_cycle` places them and only then quarantines,
-        # summarizes and finishes - and that bar WAS rebalanced.  The five keys that answer it are
-        # already written onto the ERROR row for L3, and are read here through the same function, so a
-        # sixth cannot be added to one side alone.  Failed rows go on to the lateness accounting below
-        # unchanged: the cycle did wake, and it is only the rebalance that was lost.
         if isinstance(bar := row.get("bar_open_ms"), int):
-            if row.get("phase") == "ERROR" and not _decided(row):
+            status = row.get("rebalance_status")
+            orders = row.get("orders") or []
+            if status == "unknown" or any(order.get("status") == "UNKNOWN" for order in orders):
+                unknown.add(bar)
+            elif status in {"completed", "guard_skip"} or (status is None and (row.get("phase") != "ERROR" or orders)):
+                # Legacy error rows can establish progress from orders only.
+                # Pool updates and computed exit events are decisions for L3, not executions.
+                reached.add(bar)
+            else:
                 lost.add(bar)
                 failures.append(str(row.get("error") or "未记录"))
-            else:
-                reached.add(bar)
         woke = _woke_seconds_after_close(row, interval_ms)
         if woke is None:
             unreadable += 1
@@ -343,9 +345,11 @@ def restart_cost(
     late = [value for value, bar in judged if bar is not None and value > bar]
     measurable = [value for value, bar in judged if bar is not None]
     share = (len(late) / len(measurable)) if measurable else None
-    failed = lost - reached
+    unknown -= reached
+    failed = lost - reached - unknown
     # A skip row on a failed bar is the restart finding that bar already lost: not a second miss.
-    skips = sum(1 for bar in skip_charges if bar not in failed)
+    known_skips = {bar for bar in skip_charges if isinstance(bar, int)} - failed - reached - unknown
+    skips = len(known_skips) + sum(not isinstance(bar, int) for bar in skip_charges)
     failed_bars = len(failed)
     missed = skips + failed_bars
     reasons: list[str] = []
@@ -360,6 +364,8 @@ def restart_cost(
             else f"最迟的一次在 bar 收盘后 {worst_restart:.0f} 秒；失败动作：查重启原因"
         )
         reasons.append(f"漏掉 {missed} 次再平衡（M-Q03 阈值 {params.max_missed_rebalances}）；{where}")
+    if unknown:
+        reasons.append(f"{len(unknown)} 根 K 线的订单结果未确认，需核对交易所")
     if share is not None and share > params.max_late_cycle_share:
         reasons.append(
             f"迟到周期占比 {share:.1%} 高于 M-Q03 的 {params.max_late_cycle_share:.0%}"
@@ -372,6 +378,7 @@ def restart_cost(
         # engine could separate them; a failed bar is a miss and is not a skip, so they now differ.
         "skipped_bars": skips,
         "failed_bars": failed_bars,
+        "unknown_rebalance_bars": len(unknown),
         # Named separately from the reason line because `daily_alerts` pages on this half and an alert
         # that says only "1 根 bar" sends the reader to open the report to find out what broke.
         "failed_bar_error": failures[-1] if failures else None,

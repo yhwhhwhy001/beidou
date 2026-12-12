@@ -92,6 +92,8 @@ class LiveState:
     mainnet_order_intent: dict[str, Any] = field(default_factory=dict)
     mainnet_pilot_principal: str | None = None
     mainnet_pilot_started_ms: int | None = None
+    pending_pool_leverage: list[str] = field(default_factory=list)
+    demo_order_intents: dict[str, dict[str, Any]] = field(default_factory=dict)
     mainnet_pilot_stop: str | None = None
     mainnet_pilot_day_stop: str | None = None
     restarted_at: str | None = None

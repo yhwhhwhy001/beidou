@@ -11,6 +11,7 @@ engine uses), seeds the hold with the state's own contributions and compares:
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from datetime import datetime
 from typing import Any
 
@@ -198,6 +199,27 @@ def last_scored_cycle(store: StateStore, *, bar_ms: int | None = None) -> Mappin
     return None
 
 
+def replay_cycle_state(state: LiveState, cycle: Mapping[str, Any] | None) -> tuple[LiveState, Mapping[str, Any]]:
+    """Return a scoring baseline and its pre-decision input for the last scored bar."""
+    cycle = cycle or {}
+    inputs = cycle.get("verification_inputs")
+    if isinstance(inputs, Mapping):
+        frozen = replace(
+            state,
+            universe=inputs["universe"],
+            leaving=inputs["leaving"],
+            last_contributions=cycle["contributions"],
+            last_targets=cycle["targets"],
+        )
+        return frozen, inputs
+    # Older rows did not preserve the hold seed. Their population is still stronger
+    # evidence than the mutable pool, which can advance during a failed cycle.
+    universe, leaving = cycle.get("universe"), cycle.get("leaving")
+    if isinstance(universe, list) and universe and isinstance(leaving, list):
+        state = replace(state, universe=universe, leaving=leaving)
+    return state, {"previous": state.last_contributions, "stopped_books": list(state.stopped_books)}
+
+
 def last_recorded_as_of_ms(store: StateStore) -> int | None:
     """``as_of_ms`` of the newest non-dry-run cycle: the bar the data carried, independent of the host clock."""
     for record in reversed(store.read_jsonl(store.cycles_path)):
@@ -302,6 +324,7 @@ async def verify_live_targets(
     recorded_as_of_ms: int | None = None,
     reference_symbols: Sequence[str] | None = None,
     fetch_lag: float | None = None,
+    previous_contributions: Mapping[str, Mapping[str, float]] | None = None,
 ) -> dict[str, Any]:
     """``reference_symbols``: the cross-sectional population the cycle declared (P1-01 / DL-Q1).
 
@@ -314,7 +337,7 @@ async def verify_live_targets(
     targets = model.targets(
         inputs.bars,
         inputs.funding,
-        previous=state.last_contributions,
+        previous=state.last_contributions if previous_contributions is None else previous_contributions,
         funding_history=inputs.funding_history,
         reference_symbols=reference_symbols,
     )

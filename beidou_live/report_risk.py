@@ -336,6 +336,10 @@ def _liquidity_to_close(
             before[str(entry.get("symbol"))] = float(entry["current_notional"])
         elif entry.get("symbol"):
             unrecorded[str(entry["symbol"])] = str(entry.get("reason") or "no reason recorded")
+    standing_notionals = _standing_notionals(row)
+    if standing_notionals is not None:
+        before = standing_notionals
+        unrecorded = {}
     held = dict(before)
     for order in row.get("orders") or []:
         # A restart's second pass over a bar: the fill is the first pass's, already inside `current_notional`.
@@ -1435,6 +1439,23 @@ HOLDINGS_CORRELATION_DAYS = (7, 30)
 BTC = "BTCUSDT"
 
 
+def _standing_notionals(row: Mapping[str, Any]) -> dict[str, float] | None:
+    if "positions_before" not in row:
+        return None
+    recorded = row["positions_before"]
+    if not isinstance(recorded, Mapping):
+        return {"": float("nan")}
+    notionals = {}
+    for symbol, position in recorded.items():
+        if not isinstance(position, Mapping):
+            return {"": float("nan")}
+        value = position.get("notional")
+        if not isinstance(value, int | float):
+            return {"": float("nan")}
+        notionals[str(symbol)] = float(value)
+    return notionals
+
+
 def _held_at_snapshot(row: Mapping[str, Any]) -> tuple[dict[str, float], float | None, str | None]:
     """The signed weight of each managed position at this cycle's snapshot, before its orders.
 
@@ -1462,11 +1483,13 @@ def _held_at_snapshot(row: Mapping[str, Any]) -> tuple[dict[str, float], float |
     rather than read short, and so is a NaN, which `abs(nan - 1) > tolerance` used to pass - and whose NaN
     weights then made `effective_bets` read 1.0.  None of the seven had been written as of 2026-09-25.
     """
-    notional: dict[str, float] = {}
-    for entry in (*(row.get("orders") or []), *(row.get("skipped") or [])):
-        value = entry.get("current_notional")
-        if entry.get("symbol") and isinstance(value, int | float):
-            notional[str(entry["symbol"])] = float(value)
+    notional = _standing_notionals(row)
+    if notional is None:
+        notional = {
+            str(entry["symbol"]): float(value)
+            for entry in (*(row.get("orders") or []), *(row.get("skipped") or []))
+            if entry.get("symbol") and isinstance(value := entry.get("current_notional"), int | float)
+        }
     gross, equity = row.get("gross_before"), float(row.get("equity") or 0.0)
     # `not ... > 0` rather than `<= 0`, so a NaN is refused here too.
     if not isinstance(gross, int | float) or not gross > 0 or not equity > 0:

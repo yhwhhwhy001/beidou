@@ -253,11 +253,10 @@ class MainnetOrderIntent:
     bar_open_ms: int | None
     decision_close: float | None
 
-    def agrees_with(self, ack: OrderAck | None, qty_now: float | None) -> bool:
-        if ack is None or not ack.is_terminal or self.qty_before is None or qty_now is None:
-            return False
-        if (
-            not ack.executed_qty.is_finite()
+    def matches_terminal_ack(self, ack: OrderAck) -> bool:
+        return not (
+            not ack.is_terminal
+            or not ack.executed_qty.is_finite()
             or ack.executed_qty < 0
             or ack.symbol != self.symbol
             or ack.client_order_id != self.client_order_id
@@ -267,7 +266,10 @@ class MainnetOrderIntent:
             or (ack.status == "FILLED" and ack.executed_qty != Decimal(self.quantity))
             or ack.executed_qty > Decimal(self.quantity)
             or (ack.filled and (not math.isfinite(ack.avg_price) or ack.avg_price <= 0))
-        ):
+        )
+
+    def agrees_with(self, ack: OrderAck | None, qty_now: float | None) -> bool:
+        if ack is None or self.qty_before is None or qty_now is None or not self.matches_terminal_ack(ack):
             return False
         expected = Decimal(self.qty_before) + ack.executed_qty * ack.side.sign
         return math.isfinite(qty_now) and abs(amount(qty_now) - expected) < Decimal(self.step_size) / 2
