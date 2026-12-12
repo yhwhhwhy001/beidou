@@ -64,7 +64,10 @@ from __future__ import annotations
 #      came near either (target gross at most 0.70 x USDT), but a cap that did not bind on 22 bars is a reading,
 #      not a proof that the books are one, so there is no alias and M-010's window restarts: the price named
 #      on the ruling's card.
-CONSTRUCTION_PAYLOAD_VERSION = 12
+#  13: Demo adds `leverage.daily_changes` and changes the one-rung wait from 168 to 24 valid cycles.
+#      The new execution policy starts a separate observation window. No alias. The key is omitted
+#      when disabled, so legacy profiles including mainnet keep their original digest.
+CONSTRUCTION_PAYLOAD_VERSION = 13
 
 # Digests the operator has declared to be the SAME BOOK as an earlier one.  In code rather than config
 # because the declaration is a claim about evidence: it takes a commit, and the commit carries the proof.

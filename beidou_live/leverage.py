@@ -181,6 +181,74 @@ class LeveragePlan:
     margin: dict[str, float]
 
 
+def _bounded_tiers(
+    current: dict[str, int],
+    standing: Mapping[str, int],
+    ideal: Mapping[str, int],
+    caps: Mapping[str, int],
+    tiered: Collection[str],
+    streaks: Mapping[str, int],
+    target: Mapping[str, float],
+    auto: Mapping[str, int],
+    ladder: list[int],
+    cycles: int,
+    remaining: int,
+) -> LeveragePlan:
+    """Fund a decrease before sending it. A voluntary move must never force a second symbol up.
+
+    Start at the bracket-safe standing book. Prioritise larger sustained gaps, then age and
+    symbol for deterministic ties. Safety repairs always run, even on an exhausted day.
+    """
+    before = current.copy()
+    pending: dict[str, int] = {}
+    eligible: list[tuple[int, int, str]] = []
+    for symbol, tier in ideal.items():
+        old, goal = current[symbol], min(tier, caps[symbol])
+        if old == goal or standing.get(symbol, old) != old:
+            continue
+        gap = max(1, sum(min(old, goal) <= step < max(old, goal) for step in ladder))
+        age = int(streaks.get(symbol, 0)) + 1 if symbol in tiered else cycles
+        pending[symbol] = age
+        if age * gap >= cycles:
+            eligible.append((-gap, -age, symbol))
+    candidates = [symbol for _, _, symbol in sorted(eligible)]
+    for symbol in candidates:
+        goal = min(ideal[symbol], caps[symbol])
+        if remaining > 0 and goal > current[symbol]:
+            current[symbol] = goal
+            remaining -= 1
+
+    # Weight drift or a tighter bracket can already have broken M7, even without a decrease.
+    wanted, raised, bound = hold_margin_to_auto(current, target, auto, caps, ladder)
+    remaining -= sum(current[s] == before[s] for s in raised)
+
+    def charge(s: str, level: int) -> float:
+        # A voluntary cut must still fit if the extra margin on *all* below-auto names doubles.
+        # This leaves half the savings for weight drift, without forcing a repair for the buffer.
+        unit = 1 / level
+        return abs(target.get(s, 0.0)) * (unit + max(0.0, unit - 1 / min(auto.get(s, level), caps[s])))
+
+    stressed = sum(charge(s, v) for s, v in wanted.items())
+    for symbol in candidates:
+        if remaining <= 0:
+            break
+        old, goal = wanted[symbol], min(ideal[symbol], caps[symbol])
+        if goal >= old or old != before[symbol]:
+            continue
+        # Take the closest affordable rung toward the ideal. A blocked move keeps its age.
+        for step in ladder:
+            if goal <= step < old:
+                extra = charge(symbol, step) - charge(symbol, old)
+                if stressed + extra <= bound * (1 + 1e-12):
+                    stressed += extra
+                    wanted[symbol] = step
+                    remaining -= 1
+                    break
+    carry = {s: age for s, age in pending.items() if wanted[s] == before[s]}
+    need = sum(abs(target.get(s, 0.0)) / v for s, v in wanted.items())
+    return LeveragePlan(wanted, dict(ideal), carry, {}, raised, {"tiered": need, "auto": bound})
+
+
 def plan_leverage(
     *,
     managed: Sequence[str],
@@ -196,6 +264,7 @@ def plan_leverage(
     sigma_ref: float,
     tiers: Sequence[int],
     cycles: int,
+    change_budget: int | None = None,
 ) -> LeveragePlan:
     """`by_vol`'s per-cycle decision, in the order that makes each rule bind the one after it.
 
@@ -207,6 +276,9 @@ def plan_leverage(
        ``hysteresis_step``, measured between capped values: a cap that binds every cycle is not a move
        being asked for, and must not build a streak.  No sigma this cycle keeps the standing setting.
     3. ``hold_margin_to_auto`` over the target book, also at once, for the same reason as the cap.
+
+    With an explicit daily allowance use the bracket-safe book as the starting point for
+    ``_bounded_tiers`` instead of applying delayed moves and only then repairing margin.
 
     ``target_notional`` is signed or not - only its size matters - and in the account's units, as is
     ``margin``, which the caller divides by equity.
@@ -225,6 +297,11 @@ def plan_leverage(
         tier = tier_leverage(sigma.get(symbol, math.nan), base=base, sigma_ref=sigma_ref, tiers=ladder)
         if max(tier or 0, now or 0) > cap:
             clamped[symbol] = cap
+        if change_budget is not None:
+            wanted[symbol] = min(cap, now or auto.get(symbol, base))
+            if tier is not None:
+                ideal[symbol] = tier
+            continue
         if tier is None:
             if now is not None:
                 wanted[symbol] = min(now, cap)
@@ -237,6 +314,22 @@ def plan_leverage(
         wanted[symbol] = min(now, cap) if step is None else step
         if streak:
             carry[symbol] = streak
+    if change_budget is not None:
+        forced = sum(standing.get(s, v) != v for s, v in wanted.items())
+        plan = _bounded_tiers(
+            wanted,
+            standing,
+            ideal,
+            caps,
+            tiered,
+            streaks,
+            target_notional,
+            auto,
+            ladder,
+            cycles,
+            change_budget - forced,
+        )
+        return replace(plan, clamped=clamped)
     wanted, raised, bound = hold_margin_to_auto(wanted, target_notional, auto, caps, ladder)
     need = sum(abs(float(value)) / wanted[symbol] for symbol, value in target_notional.items() if symbol in wanted)
     return LeveragePlan(

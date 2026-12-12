@@ -621,6 +621,44 @@ def live_soak(state_dir: str, days: float, root: str, check: bool) -> None:
         raise SystemExit(1)
 
 
+def _tier_status(store: StateStore) -> tuple[list[int], str]:
+    """Compare each completed cycle's settings with its own ideals, excluding retired symbols."""
+    values: list[int] = []
+    note = "合约杠杆分档记录不足，无法比较理想档位"
+    streak = 0
+    for row in reversed(store.read_jsonl(store.cycles_path)):
+        if row.get("phase") not in (None, "OK") or row.get("skip") or row.get("dry_run"):
+            continue
+        tiers = row.get("leverage_tiers")
+        universe, leaving = row.get("universe"), row.get("leaving", [])
+        if not isinstance(tiers, dict) or not isinstance(universe, list) or not isinstance(leaving, list):
+            break
+        names = universe + leaving
+        if not names or not all(isinstance(symbol, str) for symbol in names):
+            break
+        managed = sorted(set(names))
+        current, ideal = tiers.get("set"), tiers.get("ideal")
+        if not isinstance(current, dict) or any(type(current.get(s)) is not int or current[s] <= 0 for s in managed):
+            break
+        levels = sorted({current[s] for s in managed})
+        if not values:
+            values = levels
+        # Keep the current settings visible even when a missing sigma prevents comparison.
+        if not isinstance(ideal, dict) or any(type(ideal.get(s)) is not int or ideal[s] <= 0 for s in managed):
+            break
+        if not streak:
+            delta = [f"{s} {current[s]}→{ideal[s]}" for s in managed if current[s] != ideal[s]]
+            note = f"合约杠杆（本地下发记录 {row.get('at', '')}）偏离理想档位 {len(delta)}/{len(managed)}"
+            if delta:
+                note += "（下发→理想）" + "、".join(delta)
+        if len(levels) != 1 or len({ideal[s] for s in managed}) == 1:
+            break
+        streak += 1
+    if streak >= 24:  # One day of effective hourly decisions. Advisory only, never a check failure.
+        note += f"。提示：连续 {streak} 个有效周期同档，但理想档位分散，请核查换档和保证金约束"
+    return values, note
+
+
 @live.command("status")
 @click.option("--profile", default="config/live.demo.yaml", show_default=True)
 @click.option("--paper", is_flag=True, help="inspect the paper-mode state directory instead")
@@ -670,6 +708,11 @@ def live_status(
     # Then the same rows in the operator's words: the sixth time the question came back, it came back
     # to a line that answered it in the system's (`plain_leverage_lines`, 2026-09-26).
     adaptation = latest_risk_adaptation(store)
+    if not paper and payload.get("profile") == "demo" and (payload.get("portfolio") or {}).get("leverage") == "by_vol":
+        values, note = _tier_status(store)
+        if values:
+            adaptation.update(leverage_values=values, leverage_distinct=len(values))
+        click.echo(note)
     click.echo(risk_adaptation_headline(adaptation))
     plain = plain_leverage_lines(adaptation)
     click.echo("\n".join([plain[0], *(f"  {line}" for line in plain[1:])]))

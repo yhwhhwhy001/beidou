@@ -67,6 +67,7 @@ PROFILE_KEY_READERS: dict[str, str] = {
     "portfolio.leverage_sigma_ref": "beidou_live.config",
     "portfolio.leverage_tiers": "beidou_live.config",
     "portfolio.leverage_hysteresis": "beidou_live.config",
+    "portfolio.leverage_daily_changes": "beidou_live.config",
     "portfolio.margin_cap": "beidou_live.config",
     "portfolio.max_leverage": "beidou_live.config",
     "portfolio.margin_buffer": "beidou_live.config",
@@ -180,6 +181,13 @@ def live_config(profile: dict[str, Any], universe: Sequence[str], registry: Regi
     interval = str(market.get("interval", "1h"))
     leverage_raw = portfolio.get("leverage", 2)
     leverage_mode = str(leverage_raw).lower() if str(leverage_raw).lower() in ("auto", "by_vol") else "fixed"
+    daily_changes = portfolio.get("leverage_daily_changes", 0)
+    if isinstance(daily_changes, bool) or not isinstance(daily_changes, int) or daily_changes < 0:
+        raise ValueError("portfolio.leverage_daily_changes must be a nonnegative integer")
+    if daily_changes and leverage_mode == "by_vol":
+        venue_url = str((profile.get("venue") or {}).get("rest_url", "")).rstrip("/")
+        if profile.get("profile") != "demo" or venue_url != "https://demo-fapi.binance.com":
+            raise ValueError("portfolio.leverage_daily_changes is only supported on Binance Demo")
     denominator = str(portfolio.get("max_gross_denominator", "equity"))
     if denominator not in GROSS_DENOMINATORS:
         raise ValueError(f"portfolio.max_gross_denominator must be one of {GROSS_DENOMINATORS}, not {denominator!r}")
@@ -234,6 +242,7 @@ def live_config(profile: dict[str, Any], universe: Sequence[str], registry: Regi
         leverage_sigma_ref=float(portfolio.get("leverage_sigma_ref", 0.90)),
         leverage_tiers=tuple(int(tier) for tier in portfolio.get("leverage_tiers", VOL_TIERS)),
         leverage_hysteresis=int(portfolio.get("leverage_hysteresis", 168)),
+        leverage_daily_changes=daily_changes if leverage_mode == "by_vol" else 0,
         dropped_after=int(pool.get("dropped_after", 1)),
         margin_buffer=float(portfolio.get("margin_buffer", 0.10)),
         universe_refresh=str(pool.get("refresh", "never")).lower() != "never",
