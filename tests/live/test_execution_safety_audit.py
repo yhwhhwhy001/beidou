@@ -43,6 +43,22 @@ def test_stop_refuses_account_mutations(method, path):
     assert not is_risk_reducing(method, path, {})
 
 
+@pytest.mark.parametrize("fails", [False, True])
+async def test_cycle_heartbeat_keeps_running_code_identity(world, fails):
+    engine, market, store = world["engine"], world["market"], world["store"]
+    engine.runtime_build = "candidate-runtime-digest"
+    await engine.startup()
+    expected = store.read_heartbeat()
+    assert expected is not None
+    market.fail_next = int(fails)
+    await engine.guarded_cycle(world["bar"])
+    heartbeat = store.read_heartbeat()
+    assert heartbeat is not None
+    assert heartbeat["phase"] == ("ERROR" if fails else "OK")
+    assert heartbeat["runtime_build"] == expected["runtime_build"]
+    assert heartbeat["construction"] == expected["construction"]["digest"][:12]
+
+
 async def test_midday_restart_reuses_the_midnight_usdt_equity(world):
     from dataclasses import replace
     from datetime import UTC, datetime

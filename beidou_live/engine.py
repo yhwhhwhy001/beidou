@@ -911,6 +911,8 @@ class LiveEngine:
                     # one window these instruments exist for.  An outage is a reason to want the answer.
                     "registry": registry_digest(self.model),
                     **({"governance": policy_digest()} if Policy().record_digest_every_cycle else {}),
+                    "construction": construction_fingerprint(self.config)["digest"][:12],
+                    **({"runtime_build": self.runtime_build} if self.runtime_build else {}),
                     "dry_run": self.config.dry_run,
                 }
             )
@@ -3116,6 +3118,7 @@ class LiveEngine:
                 "registry": registry_digest(self.model),
                 "probes": {str(p["book"]): str(p["status"]) for p in (record.get("probes") or [])},
                 "next_bar_close_ms": int(record["bar_open_ms"]) + 2 * self.config.interval_ms,
+                **({"runtime_build": self.runtime_build} if self.runtime_build else {}),
                 "dry_run": self.config.dry_run,
             }
         )
