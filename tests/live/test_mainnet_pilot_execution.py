@@ -999,7 +999,13 @@ def test_attended_budget_wiring_and_mainnet_signoff(tmp_path, monkeypatch, signe
     if signed:
         from beidou_exchange.guard import mainnet_refusal
 
-        (tmp_path / "ISOLATED_SIGNOFF").write_text(f"profile: {profile}\n")
+        monkeypatch.setenv("BEIDOU_MAINNET_API_KEY", "test-mainnet-key")
+        monkeypatch.setattr(live_cmd, "approval_fingerprint", lambda **_: "expected-fingerprint")
+        monkeypatch.setattr(live_cmd, "APP_SUPPORT", tmp_path)
+        (tmp_path / "ISOLATED_SIGNOFF").write_text(
+            f"profile: {profile}\napproval:\n  id: test-pilot\n  starts_at: '2000-01-01T00:00:00Z'\n"
+            "  expires_at: '2099-01-01T00:00:00Z'\n  fingerprint: expected-fingerprint\n"
+        )
 
         def build_venue(*args, mainnet):
             assert mainnet_refusal(mainnet) is None
@@ -1025,4 +1031,4 @@ def test_attended_budget_wiring_and_mainnet_signoff(tmp_path, monkeypatch, signe
         assert result.exit_code == 0, result.exception
         assert "completed 1 cycle(s)" in result.output
     else:
-        assert result.exit_code == 1 and "no operator sign-off" in str(result.exception)
+        assert result.exit_code == 1 and "no operator sign-off" in result.output

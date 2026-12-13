@@ -25,15 +25,21 @@ def parse_symbol_rules(payload: Mapping[str, Any]) -> InstrumentRules | None:
     price = filters.get("PRICE_FILTER", {})
     lot = filters.get("LOT_SIZE", {})
     notional = filters.get("MIN_NOTIONAL", {})
+    market = filters.get("MARKET_LOT_SIZE", {})
+    lot_step = _decimal(lot.get("stepSize"))
+    market_step = _decimal(market.get("stepSize"))
+    step = market_step if market_step > 0 else lot_step
+    max_market_qty = _decimal(market.get("maxQty"))
     return InstrumentRules(
         symbol=symbol,
         tick_size=_decimal(price.get("tickSize"), "0.01"),
-        step_size=_decimal(lot.get("stepSize"), "0.001"),
-        min_qty=_decimal(lot.get("minQty"), "0"),
+        step_size=step,
+        min_qty=max(_decimal(lot.get("minQty")), _decimal(market.get("minQty"))),
         min_notional=_decimal(notional.get("notional"), "5"),
         status=str(payload.get("status", "")),
         contract_type=str(payload.get("contractType", "")),
         quote_asset=str(payload.get("quoteAsset", "")),
+        max_market_qty=max_market_qty if max_market_qty > 0 else None,
     )
 
 

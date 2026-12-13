@@ -14,6 +14,9 @@ its own has no cycle to dodge: nothing here imports the engine.
 
 from __future__ import annotations
 
+import hashlib
+from pathlib import Path
+
 # The field set `construction_fingerprint` hashes.  Bumped whenever a key is added or removed, and
 # reported OUTSIDE the hash so that bumping it does not itself move the digest - inside, the version
 # would change the very number it exists to explain.
@@ -211,3 +214,18 @@ def canonical_registry(digest: str | None) -> str | None:
     if digest is None:
         return None
     return REGISTRY_ALIASES.get(str(digest), str(digest))
+
+
+def runtime_source_files() -> list[Path]:
+    root = Path(__file__).resolve().parents[1]
+    return sorted(path for package in root.glob("beidou_*") for path in package.rglob("*.py"))
+
+
+def runtime_source_digest() -> str:
+    root = Path(__file__).resolve().parents[1]
+    digest = hashlib.sha256()
+    for path in runtime_source_files():
+        digest.update(path.relative_to(root).as_posix().encode())
+        digest.update(b"\0")
+        digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()

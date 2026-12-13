@@ -114,7 +114,7 @@ def strategy_shares(
 
 
 def split_by_origin(
-    income_rows: list[dict[str, Any]], own_trade_ids: Collection[str]
+    income_rows: list[dict[str, Any]], own_trade_ids: Collection[str] | Collection[tuple[str, str]]
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """(rows from fills the loop placed, rows from fills it did not) — D-032.
 
@@ -130,10 +130,11 @@ def split_by_origin(
     """
     own: list[dict[str, Any]] = []
     foreign: list[dict[str, Any]] = []
-    known = {str(trade_id) for trade_id in own_trade_ids}
+    known: set[str | tuple[str, str]] = set(own_trade_ids)
     for row in income_rows:
         trade_id = str(row.get("tradeId") or "")
-        (foreign if trade_id and trade_id not in known else own).append(row)
+        symbol_key = (str(row.get("symbol") or ""), trade_id)
+        (foreign if trade_id and trade_id not in known and symbol_key not in known else own).append(row)
     return own, foreign
 
 
@@ -142,7 +143,7 @@ def attribute(
     contributions: Mapping[str, Mapping[str, float]],
     strategy_weights: Mapping[str, float],
     *,
-    own_trade_ids: Collection[str] | None = None,
+    own_trade_ids: Collection[str] | Collection[tuple[str, str]] | None = None,
 ) -> dict[str, Any]:
     """``own_trade_ids``: when given, fills outside it are reported under ``foreign`` and kept out of
     ``by_strategy`` / ``by_symbol`` / ``total`` (D-032).  ``None`` attributes everything, as before.

@@ -40,6 +40,7 @@ class LiveState:
     last_equity: float | None = None
     day: str | None = None
     day_start_equity: float | None = None
+    day_start_observed_ms: int | None = None
     last_income_ms: int | None = None
     # FUNDING_FEE rows are read from a second window that trails `last_income_ms` by
     # `engine.FUNDING_SETTLE_LAG_MS`, because the venue publishes them after the settlement they are
@@ -94,6 +95,8 @@ class LiveState:
     mainnet_order_intent: dict[str, Any] = field(default_factory=dict)
     mainnet_pilot_principal: str | None = None
     mainnet_pilot_started_ms: int | None = None
+    pending_pool_leverage: list[str] = field(default_factory=list)
+    demo_order_intents: dict[str, dict[str, Any]] = field(default_factory=dict)
     mainnet_pilot_stop: str | None = None
     mainnet_pilot_day_stop: str | None = None
     restarted_at: str | None = None
@@ -185,14 +188,16 @@ class StateStore:
     @staticmethod
     def _parse_jsonl(text: str) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
-        for line in text.splitlines():
-            line = line.strip()
-            if not line:
+        for index, line in enumerate(text.splitlines(), 1):
+            if not line.strip():
                 continue
             try:
-                rows.append(json.loads(line))
-            except ValueError:
-                continue
+                row = json.loads(line)
+            except ValueError as exc:
+                raise StateUnreadable(f"invalid JSONL record at line {index}") from exc
+            if not isinstance(row, dict):
+                raise StateUnreadable(f"JSONL record at line {index} is not an object")
+            rows.append(row)
         return rows
 
     def read_jsonl(self, path: Path) -> list[dict[str, Any]]:
@@ -243,8 +248,14 @@ class StateStore:
         always the last one written before whatever went wrong.  At one row an hour the fsync costs
         nothing; leaving it in a buffer costs the only copy of what the loop was doing.
         """
-        with path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps({"at": utc_now_iso(), **record}, sort_keys=True, default=str) + "\n")
+        with path.open("a+b") as handle:
+            handle.seek(0, os.SEEK_END)
+            if handle.tell():
+                handle.seek(-1, os.SEEK_END)
+                if handle.read(1) != b"\n":
+                    raise StateUnreadable(f"{path.name} ends with an incomplete record")
+            row = json.dumps({"at": utc_now_iso(), **record}, sort_keys=True, default=str) + "\n"
+            handle.write(row.encode("utf-8"))
             handle.flush()
             os.fsync(handle.fileno())
 

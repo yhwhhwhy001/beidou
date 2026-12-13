@@ -45,6 +45,7 @@ class InstrumentRules:
     status: str = "TRADING"
     contract_type: str = "PERPETUAL"
     quote_asset: str = "USDT"
+    max_market_qty: Decimal | None = None
 
     @property
     def tradable(self) -> bool:

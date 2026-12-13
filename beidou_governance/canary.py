@@ -18,6 +18,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from itertools import pairwise
 from typing import Any
 
 SOAK_CYCLES = 168
@@ -109,13 +110,14 @@ def _same_bars(
     stamps = [int(row["bar_open_ms"]) for row in scored if row.get("bar_open_ms") is not None]
     if not stamps:
         return [], "?"
+    selected = set(stamps)
     first, last = min(stamps), max(stamps)
     same = [
         row
         for row in baseline
         if row.get("phase") not in ("ERROR", "SKIPPED")
         and row.get("bar_open_ms") is not None
-        and first <= int(row["bar_open_ms"]) <= last
+        and int(row["bar_open_ms"]) in selected
     ]
     text = [datetime.fromtimestamp(ms / 1000, tz=UTC).isoformat()[:16] for ms in (first, last)]
     return same, "..".join(text)
@@ -128,6 +130,10 @@ def evaluate(
     soak_cycles: int = SOAK_CYCLES,
     max_error_streak: int = 2,
     aliases: Mapping[str, str] | None = None,
+    strict: bool = False,
+    expected_universe: Sequence[str] = (),
+    expected_construction: str | None = None,
+    expected_build: str | None = None,
 ) -> CanaryResult:
     """§5's L4 row, in the order a deployment fails them: `soak`, then five of its six checks.
 
@@ -166,8 +172,9 @@ def evaluate(
     over_cap = [
         f"{row.get('at')}: {order.get('symbol')}"
         for row in decided
-        for order in (row.get("skipped") or [])
-        if str(order.get("reason")) == "PARTICIPATION_CAP"
+        for order in (row.get("skipped") or []) + (row.get("orders") or [])
+        if order.get("reason") in {"PARTICIPATION_CAP", "PARTICIPATION_CAP_BELOW_STEP", "LIQUIDITY_UNVERIFIED"}
+        or order.get("note") == "PARTICIPATION_CAPPED"
     ]
     outside = [
         f"{row.get('at')}: {symbol}"
@@ -176,9 +183,13 @@ def evaluate(
         if symbol not in set(row.get("universe") or [])
     ]
 
-    checks = (
+    checks: tuple[Check, ...] = (
         Check("soak", soaked >= soak_cycles, f"{soaked}/{soak_cycles} cycles in round {len(cut)} of {len(cut)}"),
-        Check("construction_stable", len(digests) <= 1, f"{len(digests)} distinct construction digests"),
+        Check(
+            "construction_stable",
+            len(digests) == 1 and all(row.get("construction") for row in decided),
+            f"{len(digests)} distinct construction digests",
+        ),
         # `<=` with a tolerance rather than `<`: guards firing at the same rate as the armed book is
         # the expected outcome, and a canary that demands an improvement is asking the wrong question.
         # No armed cycle over the round's bars is a comparison that could not be made, never a pass.
@@ -196,5 +207,32 @@ def evaluate(
         Check("participation", not over_cap, f"{len(over_cap)} planned orders above the cap"),
         Check("targets_in_universe", not outside, f"{len(outside)} targets outside the managed universe"),
     )
+    if expected_construction is not None:
+        candidate = resolve.get(expected_construction, expected_construction)
+        checks += (Check("proposal_construction", digests == {candidate}, f"required construction {candidate[:12]}"),)
+    if expected_build is not None:
+        builds = {row.get("runtime_build") for row in decided}
+        checks += (Check("proposal_runtime", builds == {expected_build}, f"required runtime {expected_build[:12]}"),)
+    if strict:
+        decided_bars = sorted(int(row["bar_open_ms"]) for row in decided if row.get("bar_open_ms") is not None)
+        paired = {int(row["bar_open_ms"]) for row in armed}
+        consecutive = all(right - left == 3_600_000 for left, right in pairwise(decided_bars))
+        pools = {tuple(sorted(row.get("universe") or [])) for row in decided}
+        pools_agree = (
+            len(pools) == 1
+            and () not in pools
+            and (not expected_universe or pools == {tuple(sorted(expected_universe))})
+        )
+        checks += (
+            Check("candidate_universe", pools_agree, f"{len(pools)} recorded candidate universes"),
+            Check(
+                "paired_coverage",
+                len(decided_bars) == soak_cycles
+                and consecutive
+                and set(decided_bars) == paired
+                and len(armed) == soak_cycles,
+                f"{len(decided_bars)}/{soak_cycles} completed candidate bars, {len(paired)} baseline bars",
+            ),
+        )
     registries = tuple(sorted({str(row["registry"]) for row in decided if row.get("registry")}))
     return CanaryResult(checks, soaked=soaked, registries=registries)

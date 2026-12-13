@@ -138,7 +138,8 @@ def test_plan_and_apply_read_the_same_round_as_the_command() -> None:
     record, armed = _record_as_of_2026_09_26(), _soak(0, 250, "armed")
     healthy, why = canary_health(record, armed, aliases=CONSTRUCTION_ALIASES, registry=RAN)
     assert not healthy
-    assert why == "L4: soak (82/168 cycles in round 2 of 2)"
+    assert why.startswith("L4: soak (82/168 cycles in round 2 of 2)")
+    assert "paired_coverage (81/168 completed candidate bars, 81 baseline bars)" in why
 
 
 def test_the_command_lists_every_round_and_scores_the_latest(tmp_path: Path) -> None:

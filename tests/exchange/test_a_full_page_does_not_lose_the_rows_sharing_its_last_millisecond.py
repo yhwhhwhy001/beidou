@@ -22,6 +22,7 @@ import pytest
 
 from beidou_exchange.binance_usdm.rest_client import BinanceRestClient
 from beidou_exchange.binance_usdm.venue import MAX_PAGES, PAGE_LIMIT, BinanceUsdmVenue
+from beidou_shared.types import VenueError
 
 DEMO = "https://demo-fapi.binance.com"
 VENUE_LOG = "beidou_exchange.binance_usdm.venue"
@@ -106,26 +107,19 @@ async def test_the_rows_recovered_across_the_boundary_stay_in_their_original_ord
     await venue.aclose()
 
 
-async def test_a_full_page_entirely_inside_one_millisecond_stops_loudly_instead_of_silently(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
+async def test_a_full_page_entirely_inside_one_millisecond_stops_loudly_instead_of_silently() -> None:
     """More than a page of rows on one timestamp cannot be walked past, so say so rather than truncate.
 
     /fapi/v1/income has no `fromId`; restarting at the same millisecond returns the same page forever.
-    The old code broke here too - `last <= cursor` - but returned as if the window had ended.  The rows
-    it did see are still returned: this is a monitoring gap, not a reason to lose what was read.
+    Returning a partial page would let the caller advance past unseen income.
     """
     rows = [_row(i, 7_000) for i in range(PAGE_LIMIT + 40)]
     venue, cursors = _venue_over(rows)
 
-    with caplog.at_level(logging.WARNING, logger=VENUE_LOG):
-        got = await venue.income(0, 9_999)
+    with pytest.raises(VenueError, match="pagination incomplete"):
+        await venue.income(0, 9_999)
 
-    assert [row["tranId"] for row in got] == list(range(PAGE_LIMIT)), "what was readable is kept"
-    assert cursors == [0, 7_000], "one retry at the boundary, then it gives up instead of spinning"
-    assert any("may be incomplete" in line for line in _warnings(caplog)), (
-        f"a truncated window must be logged; got {_warnings(caplog)}"
-    )
+    assert cursors == [0, 7_000]
     await venue.aclose()
 
 
@@ -203,9 +197,7 @@ async def test_an_endpoint_with_no_known_id_field_keeps_the_old_conservative_ste
     await venue.aclose()
 
 
-async def test_the_walk_is_bounded_even_if_the_venue_never_runs_out_of_pages(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
+async def test_the_walk_is_bounded_even_if_the_venue_never_runs_out_of_pages() -> None:
     """A venue answering full pages forever must cost a bounded number of requests, and say it stopped."""
     calls = {"n": 0}
 
@@ -218,10 +210,8 @@ async def test_the_walk_is_bounded_even_if_the_venue_never_runs_out_of_pages(
     client = BinanceRestClient(DEMO, "k", "s", transport=httpx.MockTransport(handler))
     venue = BinanceUsdmVenue(client)
 
-    with caplog.at_level(logging.WARNING, logger=VENUE_LOG):
-        got = await venue.income(0, 10**15)
+    with pytest.raises(VenueError, match="watermark must not advance"):
+        await venue.income(0, 10**15)
 
-    assert calls["n"] == MAX_PAGES, f"bounded at MAX_PAGES, took {calls['n']}"
-    assert len(got) == MAX_PAGES * PAGE_LIMIT
-    assert any("may be incomplete" in line for line in _warnings(caplog))
+    assert calls["n"] == MAX_PAGES
     await venue.aclose()

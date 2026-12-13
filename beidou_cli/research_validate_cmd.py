@@ -10,6 +10,7 @@ import json
 import math
 from collections.abc import Mapping
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import click
@@ -25,6 +26,7 @@ from beidou_alpha.backtest import (
     run_backtest,
 )
 from beidou_alpha.hedged import spread_panel
+from beidou_alpha.pit_integrity import apply_terminal_bars, pit_coverage
 from beidou_alpha.registry import StrategyEntry, evidence_construction_digest
 from beidou_alpha.report import render_markdown
 from beidou_alpha.signals import get_signal
@@ -222,6 +224,16 @@ def _neighbourhood_keys(strategy: str, combos: list[dict[str, Any]]) -> tuple[st
         "'pre-registration came first' is a fact in the artefact rather than in RESEARCH_LOG prose."
     ),
 )
+@click.option(
+    "--require-complete-pit",
+    is_flag=True,
+    help="Refuse to publish PIT evidence if any member bar is missing, including unverified lifecycle tails.",
+)
+@click.option(
+    "--pit-lifecycle",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    help="JSON containing externally evidenced final bar opens for historical contracts.",
+)
 def research_validate(
     strategy: str,
     params: str,
@@ -254,6 +266,8 @@ def research_validate(
     grids: str,
     guards: bool,
     exits: bool,
+    require_complete_pit: bool,
+    pit_lifecycle: Path | None,
 ) -> None:
     """Walk-forward + CPCV + DSR/PBO + stability for one strategy; writes the evidence report for the registry."""
     profile_payload = load_yaml(profile)
@@ -303,6 +317,26 @@ def research_validate(
             f"({holdout_months} months); this run sees {holdout['bars_used']} bars"
         )
     membership = _membership(root, universe_mode, panel, min_tenure, profile_payload)
+    lifecycle = None
+    if pit_lifecycle is not None:
+        if membership is None:
+            raise click.ClickException("--pit-lifecycle requires --universe pit")
+        try:
+            membership, lifecycle = apply_terminal_bars(panel, membership, json.loads(pit_lifecycle.read_bytes()))
+        except (OSError, ValueError) as exc:
+            raise click.ClickException(str(exc)) from exc
+    coverage = pit_coverage(panel, membership) if membership is not None else None
+    if coverage is not None and lifecycle is not None:
+        coverage["terminal_bars"] = lifecycle
+    if require_complete_pit and coverage is None:
+        raise click.ClickException("--require-complete-pit requires --universe pit")
+    if coverage and not coverage["complete"]:
+        gaps = coverage["gaps"]
+        details = ", ".join(f"{gap['symbol']} {gap['kind']} {gap['bars']}" for gap in gaps[:10])
+        message = f"PIT member bars missing ({len(gaps)} symbol/category entries): {details}"
+        if require_complete_pit:
+            raise click.ClickException(message)
+        click.echo(f"Warning: {message}", err=True)
     cost = cost_model(load_yaml(costs_path), use_funding=funding)
     impact = impact_model(load_yaml(costs_path), capital=capital)
     # the combos, not `entry.params`: a grid may set the funding term to 0 in every arm it evaluates
@@ -609,6 +643,7 @@ def research_validate(
         # reader has to treat its absence as "embargo == purge", which is what they were.
         "embargo": embargo_bars,
         "cpcv_groups": cpcv_groups,
+        "pit_integrity": coverage,
         "prior_trials_declared": prior_trials,
         "trial_sharpes": {key: full_sharpes_raw[key] for key in nets},
         "ledger": {

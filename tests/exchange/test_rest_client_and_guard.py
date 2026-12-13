@@ -41,7 +41,8 @@ def test_kill_switch_blocks_only_risk_increasing_writes(tmp_path: Path) -> None:
         guard.authorize("POST", "/fapi/v1/order", {"symbol": "BTCUSDT"})
     guard.authorize("POST", "/fapi/v1/order", {"symbol": "BTCUSDT", "reduceOnly": "true"})
     guard.authorize("DELETE", "/fapi/v1/order", {"symbol": "BTCUSDT"})
-    guard.authorize("POST", "/fapi/v1/leverage", {"symbol": "BTCUSDT", "leverage": 2})
+    with pytest.raises(GuardError):
+        guard.authorize("POST", "/fapi/v1/leverage", {"symbol": "BTCUSDT", "leverage": 2})
     guard.authorize("GET", "/fapi/v2/account", {})
 
 

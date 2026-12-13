@@ -154,6 +154,9 @@ def canary_health(
     *,
     aliases: Mapping[str, str] | None,
     registry: str | None,
+    expected_universe: Sequence[str] = (),
+    expected_construction: str | None = None,
+    expected_build: str | None = None,
 ) -> tuple[bool, str]:
     """L4 as a fact the promotion rule can read, or the reason it is not one.
 
@@ -173,7 +176,15 @@ def canary_health(
     """
     if not shadow:
         return False, "L4: no shadow record; run deploy/run_shadow.sh first"
-    result = evaluate_canary(shadow, baseline, aliases=aliases)
+    result = evaluate_canary(
+        shadow,
+        baseline,
+        aliases=aliases,
+        strict=True,
+        expected_universe=expected_universe,
+        expected_construction=expected_construction,
+        expected_build=expected_build,
+    )
     ran = f"ran {', '.join(result.registries)}" if result.registries else "has no decided cycle carrying a digest"
     proposal = f"the proposal is {registry}" if registry else "no model could be built from the proposal"
     vouched = registry is not None and result.registries == (registry,)
@@ -268,6 +279,8 @@ def admit(
     registry: str | None = None,
     anchor: str = WINDOW_ANCHOR,
     now: datetime | None = None,
+    expected_construction: str | None = None,
+    expected_build: str | None = None,
 ) -> Admission:
     """May this registry change be written?  Both layers, with everything measured reported back.
 
@@ -280,7 +293,9 @@ def admit(
     book, window_why = rolled(book, policy, anchor=anchor, now=now)
 
     days, days_why = clean_days(cycles, aliases=aliases, now=now)
-    healthy, canary_why = canary_health(shadow, cycles, aliases=aliases, registry=registry)
+    healthy, canary_why = canary_health(
+        shadow, cycles, aliases=aliases, registry=registry, expected_universe=after.universe
+    )
     measured = {
         "clean_days": round(days, 3),
         "clean_days_detail": days_why,

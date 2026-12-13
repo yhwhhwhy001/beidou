@@ -48,6 +48,7 @@ class Derived:
     at: str
     event: Event
     why: str
+    operating_book: str | None = None
 
 
 @dataclass(frozen=True)
@@ -233,14 +234,25 @@ def tenure(
         )
     if stopped_at is not None:
         probe_pct = None
+        operating_book = None
         for row in rows:
             if str(row.get("at")) == stopped_at:
                 entry = _probe_row(row, book) or {}
                 probe_pct = entry.get("pnl_pct")
+                deployed = row.get("books") or {}
+                # Older records sometimes label a promoted sleeve with its old probe name.
+                # The main label is explicit; other books need the per-strategy deployment map.
+                if book == "main" or (isinstance(deployed, Mapping) and deployed.get(strategy) == book):
+                    operating_book = book
                 break
         detail = f" (attributed {float(probe_pct):+.4%})" if isinstance(probe_pct, int | float) else ""
         events.append(
-            Derived(at=stopped_at, event=Event.PNL_STOP, why=f"\u00a73: the pre-registered P&L stop fired{detail}")
+            Derived(
+                at=stopped_at,
+                event=Event.PNL_STOP,
+                why=f"\u00a73: the pre-registered P&L stop fired{detail}",
+                operating_book=operating_book,
+            )
         )
 
     return Tenure(

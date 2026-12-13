@@ -3,13 +3,12 @@
 This is not an authorization system.  It is the last local check before a
 mutating request leaves the process: a mainnet host is refused unless three
 independent things all say yes (:class:`MainnetRelease`), and while the
-kill-switch file exists only risk-reducing writes (cancel, reduce-only orders,
-leverage/session control) are allowed.
+kill-switch file exists only explicitly allowed cancellations and reduce-only orders are allowed.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -20,10 +19,6 @@ ALLOWED_HOSTS: frozenset[str] = frozenset({"demo-fapi.binance.com", "testnet.bin
 # only when `mainnet_refusal` finds nothing to refuse; `ALLOWED_HOSTS` stays word for word what it was.
 MAINNET_HOSTS: frozenset[str] = frozenset({"fapi.binance.com"})
 MUTATING_METHODS: frozenset[str] = frozenset({"POST", "PUT", "DELETE"})
-# `/fapi/v1/algoOrder` (2026-10-19): Binance moved STOP_MARKET, TAKE_PROFIT_MARKET and the other conditional types
-# there from `/fapi/v1/order`.  `is_risk_reducing` answers True for every path NOT in this set (leverage, margin
-# type, listen keys), so until it was listed a risk-adding conditional order would have passed an engaged kill
-# switch as "session control".  Nothing places one today; the day something does, the switch already covers it.
 ORDER_PATHS: frozenset[str] = frozenset({"/fapi/v1/order", "/fapi/v1/batchOrders", "/fapi/v1/algoOrder"})
 #: The operator's sign-off (§4.2 item 1).  Absolute, from this file's own checkout, so a process can only be
 #: released by a sign-off committed beside the code it is running.
@@ -48,6 +43,8 @@ class MainnetRelease:
     profile_label: str
     flag: bool
     signoff_path: Path = SIGNOFF_PATH
+    write_check: Callable[[], None] | None = None
+    exit_only: bool = False
 
 
 def mainnet_refusal(release: MainnetRelease | None) -> str | None:
@@ -62,6 +59,8 @@ def mainnet_refusal(release: MainnetRelease | None) -> str | None:
         reasons.append(f"profile file {profile.name!r} does not name mainnet")
     if "mainnet" not in str(release.profile_label or "").lower():
         reasons.append(f"profile key `profile: {release.profile_label}` does not name mainnet")
+    if release.exit_only:
+        return "; ".join(reasons) or None
     signed = _signed_profile(release.signoff_path)
     if signed is None:
         reasons.append(f"no operator sign-off at {release.signoff_path}")
@@ -120,11 +119,11 @@ def normalize_host(rest_url: str, *, mainnet: MainnetRelease | None = None) -> s
 
 def is_risk_reducing(method: str, path: str, params: Mapping[str, Any]) -> bool:
     if method == "DELETE":
-        return True
-    if path in ORDER_PATHS:
+        return path in ORDER_PATHS or path in {"/fapi/v1/allOpenOrders", "/fapi/v1/algoOpenOrders"}
+    if method == "POST" and path in {"/fapi/v1/order", "/fapi/v1/algoOrder"}:
         flag = str(params.get("reduceOnly", "false")).lower()
         return flag == "true" or str(params.get("closePosition", "false")).lower() == "true"
-    return path not in ORDER_PATHS  # leverage / margin type / listen-key style session control
+    return False
 
 
 def _as_paths(value: str | Path | Sequence[str | Path] | None) -> tuple[Path, ...]:
@@ -145,6 +144,7 @@ class WriteGuard:
         mainnet: MainnetRelease | None = None,
     ) -> None:
         self.host = normalize_host(rest_url, mainnet=mainnet)
+        self.mainnet = mainnet if self.host in MAINNET_HOSTS else None
         self.kill_switch_paths = _as_paths(kill_switch_path)
 
     @property
@@ -173,5 +173,11 @@ class WriteGuard:
         method = method.upper()
         if method not in MUTATING_METHODS:
             return
-        if self.kill_switch_engaged() and not is_risk_reducing(method, path, params):
+        if is_risk_reducing(method, path, params):
+            return
+        if self.mainnet is not None:
+            if self.mainnet.exit_only or self.mainnet.write_check is None:
+                raise GuardError("mainnet risk-increasing writes require an active approval")
+            self.mainnet.write_check()
+        if self.kill_switch_engaged():
             raise GuardError(f"kill switch engaged at {self.kill_switch_path}; risk-increasing write refused")

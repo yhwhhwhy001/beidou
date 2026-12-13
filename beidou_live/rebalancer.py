@@ -6,6 +6,7 @@ the bar open time so a crash/restart inside a bar cannot double-submit.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
@@ -122,7 +123,7 @@ def plan_rebalance(
         current_qty = position.qty if position is not None else 0.0
         price = prices.get(symbol) or (position.mark_price if position is not None else None)
         rule = rules.get(symbol)
-        if price is None or price <= 0:
+        if price is None or not math.isfinite(price) or price <= 0:
             skipped.append({"symbol": symbol, "reason": "NO_PRICE"})
             continue
         if rule is None or not rule.tradable:
@@ -242,6 +243,8 @@ def plan_rebalance(
             quantity = quantize_qty(abs(delta) / price, rule)
             if reduce_only:
                 quantity = min(quantity, quantize_qty(abs(current_qty), rule))
+        if rule.max_market_qty is not None and quantity > rule.max_market_qty:
+            quantity = quantize_qty(rule.max_market_qty, rule)
         if quantity <= 0:
             skipped.append({"symbol": symbol, "reason": "QUANTITY_ROUNDS_TO_ZERO", "delta_notional": delta})
             continue
@@ -264,7 +267,15 @@ def plan_rebalance(
         # moves every backtest number, so it is a knob, off by default, and the backtest half carries
         # the same one under the same name.
         exempt_from_cap = reduce_only if params.exempt_reductions else closing
-        if params.max_participation > 0 and cap is not None and cap > 0 and not exempt_from_cap:
+        if (
+            params.max_participation > 0
+            and liquidity is not None
+            and not reduce_only
+            and (cap is None or not math.isfinite(cap) or cap <= 0)
+        ):
+            skipped.append({"symbol": symbol, "reason": "LIQUIDITY_UNVERIFIED"})
+            continue
+        if params.max_participation > 0 and cap is not None and math.isfinite(cap) and cap > 0 and not exempt_from_cap:
             allowed = params.max_participation * float(cap)
             if float(quantity) * price > allowed:
                 quantity = quantize_qty(allowed / price, rule)
@@ -312,17 +323,29 @@ def flatten_orders(
         quantity = quantize_qty(abs(position.qty), rule) if rule is not None else Decimal(str(abs(position.qty)))
         if quantity <= 0:
             quantity = Decimal(str(abs(position.qty)))
-        orders.append(
-            PlannedOrder(
-                symbol=symbol,
-                side=Side.SELL if position.qty > 0 else Side.BUY,
-                quantity=quantity,
-                reduce_only=True,
-                client_order_id=client_order_id(tag, symbol, bar_open_ms),
-                target_weight=0.0,
-                current_notional=position.notional,
-                target_notional=0.0,
-                price=position.mark_price,
+        limit = rule.max_market_qty if rule else None
+        if limit is not None and rule is not None:
+            limit = quantize_qty(limit, rule)
+            if limit <= 0:
+                raise ValueError(f"market maximum has no legal quantity for {symbol}")
+        count, remainder = divmod(quantity, limit) if limit is not None and limit < quantity else (0, quantity)
+        legs = [limit] * int(count) if count else []
+        if remainder:
+            legs.append(remainder)
+        for index, leg in enumerate(legs):
+            assert leg is not None
+            suffix = f"-{index}" if len(legs) > 1 else ""
+            orders.append(
+                PlannedOrder(
+                    symbol=symbol,
+                    side=Side.SELL if position.qty > 0 else Side.BUY,
+                    quantity=leg,
+                    reduce_only=True,
+                    client_order_id=client_order_id(tag, symbol, bar_open_ms, suffix),
+                    target_weight=0.0,
+                    current_notional=position.notional,
+                    target_notional=0.0,
+                    price=position.mark_price,
+                )
             )
-        )
     return orders

@@ -155,6 +155,8 @@ async def _one_cycle(panel, state_dir: Path, *, denominator: str, usdt_share: fl
         store=StateStore(state_dir / "live"),
     )
     await engine.startup()
+    engine.state.day_start_equity = (await engine.venue.account()).usdt_equity
+    engine.state.day_start_observed_ms = engine.clock.now_ms()
     await engine.run_cycle(market.bar_open_ms(cursor))
     return engine.store.read_jsonl(engine.store.cycles_path)[-1]
 

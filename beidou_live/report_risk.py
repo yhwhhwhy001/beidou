@@ -336,6 +336,10 @@ def _liquidity_to_close(
             before[str(entry.get("symbol"))] = float(entry["current_notional"])
         elif entry.get("symbol"):
             unrecorded[str(entry["symbol"])] = str(entry.get("reason") or "no reason recorded")
+    standing_notionals = _standing_notionals(row)
+    if standing_notionals is not None:
+        before = standing_notionals
+        unrecorded = {}
     held = dict(before)
     for order in row.get("orders") or []:
         # A restart's second pass over a bar: the fill is the first pass's, already inside `current_notional`.
@@ -873,9 +877,10 @@ def _tradable_drawdown_line(block: Mapping[str, Any]) -> str:
     """
     if not block.get("enforced"):
         return f"not enforced ({block.get('why', 'no reason recorded')})"
-    rungs = block.get("rungs_in_this_denominator") or {}
+    rungs = block.get("r8_constant_peak_sensitivity") or {}
     tail = (
-        f"；同一梯在这个分母下 = de-escalate {rungs['deescalate_at']:.0%} / rollback {rungs['rollback_at']:.0%}"
+        f"。固定高点、等额新亏损情景下的 R8 两档 USDT 回撤约为 "
+        f"{rungs['deescalate']['usdt_drawdown_at_trigger']:.1%} / {rungs['rollback']['usdt_drawdown_at_trigger']:.1%}"
         if rungs
         else ""
     )
@@ -1336,7 +1341,7 @@ def plain_leverage_lines(block: Mapping[str, Any]) -> list[str]:
     rows = [row for row in block.get("rows") or [] if row.get("weight")]
     below = [row["symbol"] for row in rows if isinstance(floor, int | float) and abs(row["weight"]) < floor]
     held = sorted((row for row in rows if row["symbol"] not in below), key=lambda row: -abs(row["weight"]))
-    lines = [f"真实杠杆（白话）：本轮没有读得出的持仓；{venue}"]
+    lines = [f"真实杠杆（白话）：本轮没有可计算的目标；{venue}"]
     if held:
         risk = sum(row["risk"] for row in held)
         shares = [row["risk"] / risk for row in held]
@@ -1348,7 +1353,7 @@ def plain_leverage_lines(block: Mapping[str, Any]) -> list[str]:
                 f"风险份额 {share:.1%}"
                 for row, share in zip(held, shares, strict=True)
             ),
-            f"合计 {len(held)} 个持仓，真实杠杆合计 {sum(abs(row['weight']) for row in held):.2f}x；"
+            f"合计 {len(held)} 个持仓目标，目标敞口合计 {sum(abs(row['weight']) for row in held):.2f}x；"
             f"最高的 {held[0]['symbol']} 是最低的 {held[-1]['symbol']} 的 "
             f"{abs(held[0]['weight']) / abs(held[-1]['weight']):.1f} 倍，风险份额在 {min(shares):.1%}–{max(shares):.1%} 之间",
         ]
@@ -1435,6 +1440,23 @@ HOLDINGS_CORRELATION_DAYS = (7, 30)
 BTC = "BTCUSDT"
 
 
+def _standing_notionals(row: Mapping[str, Any]) -> dict[str, float] | None:
+    if "positions_before" not in row:
+        return None
+    recorded = row["positions_before"]
+    if not isinstance(recorded, Mapping):
+        return {"": float("nan")}
+    notionals = {}
+    for symbol, position in recorded.items():
+        if not isinstance(position, Mapping):
+            return {"": float("nan")}
+        value = position.get("notional")
+        if not isinstance(value, int | float):
+            return {"": float("nan")}
+        notionals[str(symbol)] = float(value)
+    return notionals
+
+
 def _held_at_snapshot(row: Mapping[str, Any]) -> tuple[dict[str, float], float | None, str | None]:
     """The signed weight of each managed position at this cycle's snapshot, before its orders.
 
@@ -1462,11 +1484,13 @@ def _held_at_snapshot(row: Mapping[str, Any]) -> tuple[dict[str, float], float |
     rather than read short, and so is a NaN, which `abs(nan - 1) > tolerance` used to pass - and whose NaN
     weights then made `effective_bets` read 1.0.  None of the seven had been written as of 2026-09-25.
     """
-    notional: dict[str, float] = {}
-    for entry in (*(row.get("orders") or []), *(row.get("skipped") or [])):
-        value = entry.get("current_notional")
-        if entry.get("symbol") and isinstance(value, int | float):
-            notional[str(entry["symbol"])] = float(value)
+    notional = _standing_notionals(row)
+    if notional is None:
+        notional = {
+            str(entry["symbol"]): float(value)
+            for entry in (*(row.get("orders") or []), *(row.get("skipped") or []))
+            if entry.get("symbol") and isinstance(value := entry.get("current_notional"), int | float)
+        }
     gross, equity = row.get("gross_before"), float(row.get("equity") or 0.0)
     # `not ... > 0` rather than `<= 0`, so a NaN is refused here too.
     if not isinstance(gross, int | float) or not gross > 0 or not equity > 0:

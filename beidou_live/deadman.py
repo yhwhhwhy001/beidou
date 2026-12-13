@@ -23,6 +23,7 @@ import asyncio
 import logging
 import os
 from collections.abc import Sequence
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -47,10 +48,13 @@ def mainnet_watch_problems(alert_urls: Sequence[str], deadman_url: str) -> list[
     down 5.5 days and nobody was told.  Names only, never values: the URLs are tokens.
     """
     problems = []
-    if len([url for url in alert_urls if url]) < 2:
+    providers = {urlsplit(url).hostname for url in alert_urls if urlsplit(url).scheme == "https"}
+    if len(providers - {None}) < 2:
         problems.append("two alert channels are required (alerts.webhook_url and alerts.webhook_url_2)")
-    if not deadman_url:
-        problems.append(f"no off-host dead-man ({MAINNET_URL_ENV} is not in the environment)")
+    target = urlsplit(deadman_url)
+    other = {loop_url(), os.environ.get("BEIDOU_DEADMAN_CHECK_URL", "").strip(), *alert_urls}
+    if target.scheme != "https" or not target.hostname or target.hostname in providers or deadman_url in other:
+        problems.append(f"no independent off-host dead-man ({MAINNET_URL_ENV})")
     return problems
 
 

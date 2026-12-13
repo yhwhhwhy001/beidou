@@ -70,7 +70,7 @@ def test_each_holding_carries_the_records_own_leverage_volatility_and_risk_share
     shares = [float(re.findall(r"风险份额 ([0-9.]+)%", line)[0]) for line in holdings.values()]
     assert abs(sum(shares) - 100.0) < 0.2, "份额只在持仓之间分，不持有的名字不占"
     summary = next(line for line in lines if line.startswith("合计"))
-    assert f"合计 4 个持仓，真实杠杆合计 {sum(abs(TARGETS[symbol]) for symbol in HELD):.2f}x" in summary
+    assert f"合计 4 个持仓目标，目标敞口合计 {sum(abs(TARGETS[symbol]) for symbol in HELD):.2f}x" in summary
     assert f"是最低的 UNIUSDT 的 {abs(TARGETS['BTCUSDT'] / TARGETS['UNIUSDT']):.1f} 倍" in summary
 
 
@@ -114,7 +114,7 @@ def test_a_cycle_without_volatility_still_says_what_the_venue_number_does(tmp_pa
     lines = plain_leverage_lines(latest_risk_adaptation(_store(tmp_path, vols=None)))
 
     assert lines == [
-        "真实杠杆（白话）：本轮没有读得出的持仓；交易所那一栏的 5x 只决定开仓占用多少保证金（名义的 1/5），"
+        "真实杠杆（白话）：本轮没有可计算的目标；交易所那一栏的 5x 只决定开仓占用多少保证金（名义的 1/5），"
         "不决定盈亏，也不决定强平"
     ]
 

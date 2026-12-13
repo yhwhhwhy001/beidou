@@ -132,8 +132,11 @@ class MainnetLimits:
         if projected > self.symbol_usdt:
             return "MAINNET_SYMBOL_LIMIT"
         exposure[order.symbol] = projected
-        if sum(exposure.values()) > self.gross_usdt:
+        projected_gross = sum(exposure.values())
+        if projected_gross > self.gross_usdt:
             return "MAINNET_GROSS_LIMIT"
+        if self.planned_gross_usdt is not None and projected_gross > self.planned_gross_usdt:
+            return "MAINNET_PLANNED_GROSS_LIMIT"
         return None
 
     def checked_exposure(self, snapshot: Snapshot) -> tuple[dict[str, Decimal], str | None]:
@@ -252,12 +255,12 @@ class MainnetOrderIntent:
     reduce_only: bool
     bar_open_ms: int | None
     decision_close: float | None
+    approved_order_usdt: str | None = None
 
-    def agrees_with(self, ack: OrderAck | None, qty_now: float | None) -> bool:
-        if ack is None or not ack.is_terminal or self.qty_before is None or qty_now is None:
-            return False
-        if (
-            not ack.executed_qty.is_finite()
+    def matches_terminal_ack(self, ack: OrderAck) -> bool:
+        return not (
+            not ack.is_terminal
+            or not ack.executed_qty.is_finite()
             or ack.executed_qty < 0
             or ack.symbol != self.symbol
             or ack.client_order_id != self.client_order_id
@@ -267,7 +270,10 @@ class MainnetOrderIntent:
             or (ack.status == "FILLED" and ack.executed_qty != Decimal(self.quantity))
             or ack.executed_qty > Decimal(self.quantity)
             or (ack.filled and (not math.isfinite(ack.avg_price) or ack.avg_price <= 0))
-        ):
+        )
+
+    def agrees_with(self, ack: OrderAck | None, qty_now: float | None) -> bool:
+        if ack is None or self.qty_before is None or qty_now is None or not self.matches_terminal_ack(ack):
             return False
         expected = Decimal(self.qty_before) + ack.executed_qty * ack.side.sign
         return math.isfinite(qty_now) and abs(amount(qty_now) - expected) < Decimal(self.step_size) / 2

@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Sequence
+import time
+from collections.abc import Callable, Sequence
 from decimal import ROUND_DOWN, Decimal
 from pathlib import Path
 from typing import Any
 
+from beidou_live.state import StateStore, StateUnreadable
 from beidou_shared.binance_rules import parse_exchange_info
 from beidou_shared.types import (
     AccountState,
@@ -27,6 +29,24 @@ from beidou_shared.types import (
 )
 
 
+def paper_wallet_check(path: Path, attribution: Sequence[dict[str, Any]], watermark: int | None) -> str | None:
+    data = json.loads(path.read_bytes())
+    if data.get("legacy_income_gap") or "income" not in data or watermark is None:
+        return "Paper 历史损益缺失或水位未确认"
+    income = data["income"]
+    event_keys = {str(row["tranId"]) for row in income}
+    if len(event_keys) != len(income):
+        return "Paper 收入事件有重复标识"
+    pending = math.fsum(float(row["income"]) for row in income if int(row["time"]) > watermark)
+    ledger = math.fsum(
+        float(row.get("total", 0.0)) + float((row.get("foreign") or {}).get("total", 0.0)) for row in attribution
+    )
+    delta = float(data["balance"]) - float(data["initial_balance"])
+    if not math.isclose(delta, ledger + pending, abs_tol=1e-6, rel_tol=0.0):
+        return f"Paper 钱包与归因及待入账流水有差额 {delta - ledger - pending:+.8f} USDT"
+    return None
+
+
 class PaperVenue:
     def __init__(
         self,
@@ -35,9 +55,11 @@ class PaperVenue:
         balance: float = 10_000.0,
         fee_rate: float = 0.0005,
         state_path: Path | None = None,
+        now_ms: Callable[[], int] | None = None,
     ) -> None:
         self._rules = dict(rules)
         self.balance = balance
+        self.initial_balance = balance
         self.fee_rate = fee_rate
         self.prices: dict[str, float] = {}
         self.qty: dict[str, float] = {}
@@ -45,7 +67,9 @@ class PaperVenue:
         self.leverage: dict[str, int] = {}
         self.orders: dict[str, OrderAck] = {}
         self.income_log: list[dict[str, Any]] = []
+        self.legacy_income_gap = False
         self._state_path = state_path
+        self._now_ms = now_ms or (lambda: time.time_ns() // 1_000_000)
         self._next_id = 1
         if state_path is not None and state_path.exists():
             self._load(state_path)
@@ -58,9 +82,20 @@ class PaperVenue:
     def _load(self, path: Path) -> None:
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
-        except (ValueError, OSError):
-            return
+        except (ValueError, OSError) as exc:
+            raise StateUnreadable(f"Paper venue state is unreadable: {path}") from exc
+        if not isinstance(payload, dict) or not any(key in payload for key in ("balance", "qty")):
+            raise StateUnreadable(f"Paper venue state lacks account fields: {path}")
+        if "income" not in payload and payload.get("orders"):
+            # Old Paper state did not persist income, so a missing historical event is unrecoverable here.
+            self.legacy_income_gap = True
+        self.legacy_income_gap = self.legacy_income_gap or bool(payload.get("legacy_income_gap"))
+        self.income_log = list(payload.get("income", []))
+        self.leverage = {name: int(value) for name, value in payload.get("leverage", {}).items()}
         self.balance = float(payload.get("balance", self.balance))
+        self.initial_balance = float(payload.get("initial_balance", self.balance))
+        if not math.isfinite(self.balance) or not math.isfinite(self.initial_balance):
+            raise StateUnreadable(f"Paper venue balance is non-finite: {path}")
         self.qty = {
             symbol: self._restore_quantity(symbol, float(qty)) for symbol, qty in payload.get("qty", {}).items()
         }
@@ -88,10 +123,14 @@ class PaperVenue:
             return
         payload = {
             "balance": self.balance,
+            "initial_balance": self.initial_balance,
             "qty": self.qty,
             "entry": self.entry,
             "prices": self.prices,
             "next_id": self._next_id,
+            "income": self.income_log,
+            "leverage": self.leverage,
+            "legacy_income_gap": self.legacy_income_gap,
             "orders": {
                 k: {
                     "symbol": a.symbol,
@@ -107,9 +146,7 @@ class PaperVenue:
             },
         }
         self._state_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self._state_path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
-        tmp.replace(self._state_path)
+        StateStore._atomic_write(self._state_path, json.dumps(payload, indent=2, sort_keys=True))
 
     # --- marks ----------------------------------------------------------------
     def mark(self, prices: dict[str, float]) -> None:
@@ -174,6 +211,7 @@ class PaperVenue:
             qty = min(qty, abs(Decimal(str(current))))
         elif Decimal(str(price)) * request.quantity < rule.min_notional:
             raise VenueError("Order's notional must be no smaller than minNotional", code=-4164)
+        qty = qty.quantize(rule.step_size, rounding=ROUND_DOWN)
         self._fill(request.symbol, float(qty) * request.side.sign, price)
         ack = OrderAck(
             request.symbol,
@@ -196,12 +234,17 @@ class PaperVenue:
         new = float(Decimal(str(current)) + Decimal(str(signed_qty)))
         fee = abs(signed_qty) * price * self.fee_rate
         self.balance -= fee
-        self.income_log.append({"symbol": symbol, "incomeType": "COMMISSION", "income": -fee})
+        fill_fields = {"symbol": symbol, "time": self._now_ms(), "asset": "USDT"}
+        self.income_log.append(
+            fill_fields | {"incomeType": "COMMISSION", "income": -fee, "tranId": f"{self._next_id}:fee"}
+        )
         if current != 0.0 and (current > 0) != (signed_qty > 0):
             closed = min(abs(current), abs(signed_qty)) * (1 if current > 0 else -1)
             realized = closed * (price - self.entry[symbol])
             self.balance += realized
-            self.income_log.append({"symbol": symbol, "incomeType": "REALIZED_PNL", "income": realized})
+            self.income_log.append(
+                fill_fields | {"incomeType": "REALIZED_PNL", "income": realized, "tranId": f"{self._next_id}:pnl"}
+            )
         if abs(new) < 1e-12:
             self.qty.pop(symbol, None)
             self.entry.pop(symbol, None)
@@ -223,5 +266,4 @@ class PaperVenue:
         return []
 
     async def income(self, start_ms: int, end_ms: int) -> list[dict[str, Any]]:
-        rows, self.income_log = self.income_log, []
-        return rows
+        return [dict(row) for row in self.income_log if start_ms < row["time"] <= end_ms]

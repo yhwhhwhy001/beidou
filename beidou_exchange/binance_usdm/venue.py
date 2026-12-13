@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import time
 from collections.abc import Sequence
 from decimal import Decimal
@@ -34,6 +35,27 @@ def _float(value: Any, default: float = 0.0) -> float:
         return default
 
 
+def required_bool(payload: dict[str, Any], key: str) -> bool:
+    value = payload.get(key)
+    if type(value) is not bool:
+        raise VenueError(f"invalid or missing {key}")
+    return value
+
+
+def required_number(payload: dict[str, Any], key: str) -> float:
+    value = _float(payload.get(key), math.nan)
+    if not math.isfinite(value):
+        raise VenueError(f"invalid or missing {key}")
+    return value
+
+
+def required_leverage(payload: dict[str, Any]) -> int:
+    value = required_number(payload, "leverage")
+    if not value.is_integer() or not 1 <= value <= 125:
+        raise VenueError("invalid leverage value")
+    return int(value)
+
+
 def parse_order_ack(payload: dict[str, Any]) -> OrderAck:
     executed = Decimal(str(payload.get("executedQty", "0") or "0"))
     return OrderAck(
@@ -61,9 +83,11 @@ def parse_position(payload: dict[str, Any]) -> Position | None:
     * ``leverage`` reads "0" in both, so it is not a usable record of what was set -
       ``state.leverage_set`` is.
     """
-    qty = _float(payload.get("positionAmt"))
+    qty = required_number(payload, "positionAmt")
     if qty == 0.0:
         return None
+    if not payload.get("symbol"):
+        raise VenueError("open position has no symbol")
     raw_notional = payload.get("notional")
     unrealized = payload.get("unRealizedProfit")
     if unrealized is None:
@@ -116,17 +140,22 @@ class BinanceUsdmVenue:
 
     async def hedge_mode(self) -> bool:
         payload = await self._client.get("/fapi/v1/positionSide/dual", signed=True)
-        return bool(payload.get("dualSidePosition", False))
+        return required_bool(payload, "dualSidePosition")
 
     async def account(self) -> AccountState:
         payload = await self._client.get("/fapi/v2/account", signed=True)
         positions: dict[str, Position] = {}
-        for row in payload.get("positions", []):
+        rows = payload.get("positions")
+        if not isinstance(rows, list):
+            raise VenueError("account positions did not return a list")
+        for row in rows:
             position = parse_position(row)
             if position is not None:
+                if position.symbol in positions:
+                    raise VenueError("duplicate open position")
                 positions[position.symbol] = position
-        equity = _float(payload.get("totalMarginBalance"))
-        initial_margin = _float(payload.get("totalInitialMargin"))
+        equity = required_number(payload, "totalMarginBalance")
+        initial_margin = required_number(payload, "totalInitialMargin") if "totalInitialMargin" in payload else math.inf
         # Observed on demo-fapi 2026-09-04: totalInitialMargin comes back as 92233720368.54775807, which is
         # int64 max scaled by 1e8 - an overflow sentinel, not a number.  The venue then derives
         # availableBalance and maxWithdrawAmount as 0 from it, which would make the margin scaler drop every
@@ -138,25 +167,29 @@ class BinanceUsdmVenue:
         usdt_equity: float | None = None
         for asset in payload.get("assets") or []:
             if str(asset.get("asset", "")).upper() == "USDT":
-                usdt_equity = _float(asset.get("marginBalance"))
+                usdt_equity = required_number(asset, "marginBalance")
                 break
         return AccountState(
-            wallet_balance=_float(payload.get("totalWalletBalance")),
-            available_balance=_float(payload.get("availableBalance")),
+            wallet_balance=required_number(payload, "totalWalletBalance"),
+            available_balance=required_number(payload, "availableBalance"),
             equity=equity,
             positions=positions,
             hedge_mode=False,
-            can_trade=bool(payload.get("canTrade", True)),
+            can_trade=required_bool(payload, "canTrade"),
             margin_fields_reliable=reliable,
             usdt_equity=usdt_equity,
         )
 
     async def positions(self) -> dict[str, Position]:
         payload = await self._client.get("/fapi/v2/positionRisk", signed=True)
+        if not isinstance(payload, list):
+            raise VenueError("positionRisk did not return a list")
         result: dict[str, Position] = {}
         for row in payload:
             position = parse_position(row)
             if position is not None:
+                if position.symbol in result:
+                    raise VenueError("duplicate open position")
                 result[position.symbol] = position
         return result
 
@@ -167,13 +200,23 @@ class BinanceUsdmVenue:
 
     async def set_leverage(self, symbol: str, leverage: int) -> int:
         payload = await self._client.post("/fapi/v1/leverage", {"symbol": symbol, "leverage": int(leverage)})
-        return int(_float(payload.get("leverage"), float(leverage)))
+        if payload.get("symbol", symbol) != symbol:
+            raise VenueError("leverage acknowledgement names a different symbol")
+        return required_leverage(payload)
 
     async def configured_leverage(self) -> dict[str, int]:
         payload = await self._client.get("/fapi/v1/symbolConfig", signed=True)
         if not isinstance(payload, list):
             raise VenueError("symbolConfig did not return a list")
-        return {str(row["symbol"]): int(str(row["leverage"])) for row in payload}
+        symbols = [str(row.get("symbol") or "") for row in payload]
+        if len(set(symbols)) != len(payload) or "" in symbols:
+            raise VenueError("symbolConfig contains invalid or duplicate symbols")
+        # Demo returns zero for many unset contracts. Preserve that as an absent observation.
+        return {
+            name: required_leverage(row)
+            for name, row in zip(symbols, payload, strict=True)
+            if _float(row.get("leverage"), math.nan) != 0
+        }
 
     async def has_open_algo_orders(self) -> bool:
         payload = await self._client.get("/fapi/v1/openAlgoOrders", signed=True)
@@ -292,8 +335,8 @@ class BinanceUsdmVenue:
         """
         multi = await self._client.get("/fapi/v1/multiAssetsMargin", signed=True)
         rows = await self._client.get("/fapi/v2/positionRisk", signed=True)
-        isolated = sorted({str(row.get("symbol", "")) for row in rows if bool(row.get("isolated", False))})
-        return {"multi_assets": bool(multi.get("multiAssetsMargin", False)), "isolated_symbols": isolated}
+        isolated = sorted({str(row.get("symbol", "")) for row in rows if required_bool(row, "isolated")})
+        return {"multi_assets": required_bool(multi, "multiAssetsMargin"), "isolated_symbols": isolated}
 
     async def _paged(self, path: str, start_ms: int, end_ms: int) -> list[dict[str, Any]]:
         """Every row of ``[start_ms, end_ms]``, in the order the venue returned them.
@@ -355,12 +398,4 @@ class BinanceUsdmVenue:
                 # rather than spin, and say so.
                 break
             cursor = max(last, cursor)
-        logger.warning(
-            "%s: stopped paging [%d, %d] at cursor %d holding %d row(s); the window may be incomplete",
-            path,
-            int(start_ms),
-            int(end_ms),
-            cursor,
-            len(rows),
-        )
-        return rows
+        raise VenueError(f"{path} pagination incomplete after {len(rows)} rows; watermark must not advance")
