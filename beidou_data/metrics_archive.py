@@ -9,8 +9,8 @@ The publication schedule, measured 2026-09-07: a day's file appears at about T+1
 (three consecutive days landed at 06:58, 06:52 and 06:43).  So "today" and usually "yesterday morning"
 are legitimately absent, and a sync that treated absence as failure would be red every morning.
 
-Every frame leaves here in the canonical shape of ``beidou_data.metrics`` - ``open_time``, never
-``create_time`` - because the whole point of that module is that the conversion happens exactly once.
+Frames leave in archive storage format. The published stamp doubles as the ingest watermark,
+and ``MetricsStore.load`` normalizes it when analytical callers read the archive.
 """
 
 from __future__ import annotations

@@ -56,6 +56,26 @@ def test_drift_ok_and_insufficient(tmp_path: Path) -> None:
     assert payload["cycles"] > 0 and payload["drift"]["status"] in {"OK", "INSUFFICIENT_DATA"}
 
 
+def test_daily_metrics_parity_uses_the_universe_before_a_restart_skip(tmp_path: Path) -> None:
+    import pandas as pd
+
+    from beidou_data.store import MetricsStore
+
+    store = StateStore(tmp_path / "state")
+    bar = 1_756_800_000_000
+    store.append_cycle({"bar_open_ms": bar, "universe": ["BTCUSDT"], "orders": []})
+    store.append_cycle({"bar_open_ms": bar, "phase": "SKIPPED", "orders": []})
+    frame = pd.DataFrame(
+        {"open_time": [bar], "symbol": ["BTCUSDT"], "sum_open_interest": [5.0], "count_long_short_ratio": [1.3]}
+    )
+    for kind in ("metrics", "metrics_snapshot"):
+        MetricsStore(tmp_path / "data", kind=kind).append("BTCUSDT", frame)
+
+    payload = daily_payload(store, "2025-09-02", data_root=tmp_path / "data")
+
+    assert payload["metrics_parity"]["symbols_compared"] == 1
+
+
 def test_daily_payload_reports_probe_books(tmp_path: Path) -> None:
     from beidou_live.probe import ProbeParams
     from beidou_live.reports import daily_markdown

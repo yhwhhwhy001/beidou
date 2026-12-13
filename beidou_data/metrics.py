@@ -1,19 +1,13 @@
 """Binance futures metrics, in ONE timestamp convention (DL-D2 / KILL-Q11).
 
-Research eats the T+1 daily archive; live can only read the 30-day REST window.  Measured against the
-venue on 2026-09-07, those two carry the SAME numbers under DIFFERENT stamps:
+Research uses the T+1 daily archive and live reads the 30-day REST window. On 2026-09-07 the
+two sources carried the same numbers under different stamps:
 
     archive `create_time` == rest `timestamp` - 5 minutes    (166/166 exact at -5min; 0/165 at 0, +-10)
 
-A join on ``create_time == timestamp`` is therefore wrong for every bucket, and wrong in the direction
-that flatters: research would see a value five minutes before live could have read it.  One bucket of
-open interest moves a median 0.090% and a p95 1.15% - small, systematic, and always favourable.  That
-is KILL-027's shape, and it is the reason this module exists before any ingestion does.
-
-Which stamp is which was measured rather than guessed, because guessing would be the same mistake one
-level down: re-reading the three newest REST buckets six minutes apart returned byte-identical values,
-so the newest row is a COMPLETE bucket and its timestamp is the bucket CLOSE.  The archive's is the
-bucket OPEN, and there is no partial-bucket hazard.
+The daily archive switched to the REST close stamp on 2026-11-16 UTC. The transition repeats the
+same observation at 23:55 in the previous day's file and 00:00 in the new day's file. The archive
+store preserves published stamps on disk and normalizes them when read for analysis.
 
 Publication latency, from the same session: the archive for a day appears at about T+1 06:45-07:00
 UTC (three consecutive days: 06:58, 06:52, 06:43); a REST bucket is served roughly two to three
@@ -77,6 +71,7 @@ REST_SOURCES: tuple[tuple[str, dict[str, str]], ...] = (
 REST_TO_ARCHIVE = dict(REST_SOURCES[0][1])
 
 PERIOD_MS = {"5m": 300_000, "15m": 900_000, "30m": 1_800_000, "1h": 3_600_000, "2h": 7_200_000}
+ARCHIVE_CLOSE_STAMP_FROM_MS = int(pd.Timestamp("2026-11-16", tz="UTC").value // 1_000_000)
 
 
 def period_ms(period: str) -> int:
@@ -86,12 +81,28 @@ def period_ms(period: str) -> int:
         raise ValueError(f"unsupported metrics period {period!r}; known: {sorted(PERIOD_MS)}") from None
 
 
-def bucket_open_from_archive(create_time: str | pd.Timestamp) -> int:
-    """The archive stamps a bucket by its OPEN, so this is already canonical."""
+def _archive_stamp_ms(create_time: str | pd.Timestamp) -> int:
     stamp = pd.Timestamp(create_time)
     if stamp.tzinfo is None:
         stamp = stamp.tz_localize("UTC")
     return int(stamp.value // 1_000_000)
+
+
+def bucket_open_from_archive(create_time: str | pd.Timestamp) -> int:
+    """Normalize both Binance archive stamp conventions to the bucket open."""
+    stamp = _archive_stamp_ms(create_time)
+    return stamp - PERIOD_MS["5m"] if stamp >= ARCHIVE_CLOSE_STAMP_FROM_MS else stamp
+
+
+def normalize_archive_stamps(frame: pd.DataFrame) -> pd.DataFrame:
+    """Read the archive on the same clock as snapshots, preserving the ingest watermark."""
+    if not (frame["open_time"] >= ARCHIVE_CLOSE_STAMP_FROM_MS).any():
+        return frame
+    ordered = frame.sort_values("open_time").copy()
+    close_stamps = ordered["open_time"] >= ARCHIVE_CLOSE_STAMP_FROM_MS
+    ordered.loc[close_stamps, "open_time"] -= PERIOD_MS["5m"]
+    # The previous day's open-stamped bucket takes precedence at the transition.
+    return ordered.drop_duplicates("open_time", keep="first").reset_index(drop=True)
 
 
 def bucket_open_from_rest(timestamp_ms: int, period: int) -> int:
@@ -130,18 +141,14 @@ def _frame(rows: list[dict[str, Any]]) -> pd.DataFrame:
 
 
 def parse_archive_csv(text: str) -> pd.DataFrame:
-    """One day of the archive, in the canonical shape.  ``create_time`` does not survive the call.
-
-    Dropping the source column is the point: two names for one instant is how the five minutes got in,
-    and a frame that carries both invites a future join on the wrong one.
-    """
+    """Parse one archive day for storage, retaining the published time for the ingest watermark."""
     raw = pd.read_csv(io.StringIO(text))
     missing = [c for c in ("create_time", "symbol") if c not in raw.columns]
     if missing:
         raise ValueError(f"archive metrics csv is missing {missing}; got {list(raw.columns)}")
     rows = [
         {
-            "open_time": bucket_open_from_archive(row["create_time"]),
+            "open_time": _archive_stamp_ms(row["create_time"]),
             "symbol": str(row["symbol"]),
             **{c: row.get(c) for c in VALUE_COLUMNS},
         }

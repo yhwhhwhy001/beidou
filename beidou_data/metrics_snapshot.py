@@ -148,26 +148,41 @@ def metrics_parity(
     A dead ARCHIVE looks the same from here: from 2026-09-09 every call compared the buckets of
     2026-09-07, the last day anything had ingested, and answered rate 0.0.
 
-    ``columns`` narrows the comparison to the ones a caller vouches for; unset, every shared column.
+    ``columns`` names the columns a caller vouches for. Every named column needs at least one
+    paired value, and freshness is limited by the oldest of their newest comparisons.
+    Without an explicit list, compare the shared columns that have paired values.
     """
+    no_evidence = {"overlapping": 0, "differing": 0, "rate": None, "through": None}
     if snapshot.empty or archive.empty:
-        return {"overlapping": 0, "differing": 0, "rate": None, "through": None}
+        return no_evidence
     shared = [c for c in snapshot.columns if c in archive.columns and c not in ("open_time", "symbol")]
-    compared = [c for c in shared if columns is None or c in columns]
+    compared = shared if columns is None else list(columns)
+    if not compared or any(c not in shared for c in compared):
+        return no_evidence
     merged = snapshot.merge(archive, on="open_time", suffixes=("_snap", "_arch"))
-    if merged.empty or not compared:
-        return {"overlapping": 0, "differing": 0, "rate": None, "through": None}
+    measurable = pd.Series(False, index=merged.index)
     differing = pd.Series(False, index=merged.index)
+    newest_by_column: list[int] = []
     for column in compared:
         left, right = merged[f"{column}_snap"], merged[f"{column}_arch"]
+        paired = left.notna() & right.notna()
+        if not paired.any():
+            if columns is not None:
+                return no_evidence
+            continue
+        newest_by_column.append(int(merged.loc[paired, "open_time"].max()))
+        measurable |= paired
         allowed = RELATIVE_TOLERANCE[column] * right.abs() if column in RELATIVE_TOLERANCE else tolerance
-        differing |= ~((left - right).abs() <= allowed) & left.notna() & right.notna()
+        differing |= ~((left - right).abs() <= allowed) & paired
+    overlapping = int(measurable.sum())
+    if not overlapping:
+        return no_evidence
     count = int(differing.sum())
     return {
-        "overlapping": len(merged),
+        "overlapping": overlapping,
         "differing": count,
-        "rate": count / len(merged),
-        "through": int(merged["open_time"].max()),
+        "rate": count / overlapping,
+        "through": max(newest_by_column) if columns is None else min(newest_by_column),
     }
 
 

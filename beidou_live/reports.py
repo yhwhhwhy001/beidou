@@ -273,7 +273,7 @@ def daily_payload(
         # existed with nothing calling it - which is the shape this repository keeps finding, a
         # measurement that is written but never taken.
         "metrics_parity": metrics_parity_status(
-            sorted(cycles[-1].get("universe") or []) if cycles else [], data_root, now=now or datetime.now(UTC)
+            sorted(latest(cycles, "universe") or []), data_root, now=now or datetime.now(UTC)
         ),
         "collateral_drift": (
             {} if usdt_only else collateral_drift(_cycles(store), store.read_jsonl(store.attribution_path))

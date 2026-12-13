@@ -187,6 +187,31 @@ def test_a_partially_stored_day_is_fetched_again(tmp_path: Path) -> None:
     assert any("2026-09-05" in path for path in asked)
 
 
+def test_archive_read_normalizes_the_stamp_change_without_moving_the_watermark(tmp_path: Path) -> None:
+    from beidou_data.metrics import parse_archive_csv
+    from beidou_data.store import MetricsStore
+
+    csv = "\n".join(
+        [
+            CSV.splitlines()[0],
+            "2026-11-15 23:55:00,BTCUSDT,10,1,1,1,1,1",
+            "2026-11-16 00:00:00,BTCUSDT,10,1,1,1,1,1",
+            "2026-11-16 00:05:00,BTCUSDT,20,1,1,1,1,1",
+        ]
+    )
+    frame = parse_archive_csv(csv)
+    archive = MetricsStore(tmp_path)
+    snapshot = MetricsStore(tmp_path, kind="metrics_snapshot")
+    archive.append("BTCUSDT", frame)
+    snapshot.append("BTCUSDT", frame)
+
+    read = archive.load("BTCUSDT")
+    assert read.open_time.tolist() == frame.open_time.iloc[:2].tolist()
+    assert read.sum_open_interest.tolist() == [10, 20]
+    assert archive.last_open_time("BTCUSDT") == frame.open_time.iloc[-1]
+    assert snapshot.load("BTCUSDT").open_time.tolist() == frame.open_time.tolist()
+
+
 # --- the gate that makes the ingestion safe --------------------------------------------------------
 
 
