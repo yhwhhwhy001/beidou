@@ -88,6 +88,25 @@ def test_nothing_to_ingest_is_refused_rather_than_reported_as_done(tmp_path: Pat
     assert not asked, "the ingest was never asked"
 
 
+def test_a_failed_symbol_makes_the_nightly_command_fail(
+    tmp_path: Path, asked: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def sync(client: Any, store: MetricsStore, symbols: list[str], **kwargs: Any) -> dict[str, int]:
+        assert symbols == ["BTCUSDT", "STRKUSDT"]
+        store.append("BTCUSDT", pd.DataFrame({"open_time": [0], "symbol": ["BTCUSDT"]}))
+        kwargs["failed"]["STRKUSDT"] = "ConnectError"
+        return {"BTCUSDT": 1}
+
+    monkeypatch.setattr(data_cmd, "sync_metrics", sync)
+    result = CliRunner().invoke(main, ["data", "metrics", "--root", str(tmp_path), "--symbols", "BTCUSDT,STRKUSDT"])
+
+    assert result.exit_code == 1, result.output
+    assert "BTCUSDT: 1 rows stored" in result.output
+    assert "STRKUSDT: FAILED (ConnectError)" in result.output
+    assert MetricsStore(tmp_path).last_open_time("BTCUSDT") == 0
+    assert not asked
+
+
 def test_the_research_ingest_still_takes_its_own_symbols_and_window(tmp_path: Path, asked: dict[str, Any]) -> None:
     """The 2026-09-09 pit ingest passes all three; defaults must not leak into an explicit run."""
     result = CliRunner().invoke(
@@ -147,4 +166,4 @@ def test_a_symbol_whose_fetch_failed_says_failed(tmp_path: Path, monkeypatch: py
         assert lines[symbol].startswith(f"{symbol}: FAILED (ProxyError: 503 Service Unavailable)"), result.stdout
         assert "published no day" not in lines[symbol] and "unchanged" not in lines[symbol]
     assert "published no day" in lines["BTCUSDT"], "a 404 on every day is still the archive's answer"
-    assert result.exit_code == 0, "like `data sync`: one symbol's error is printed, the job goes on"
+    assert result.exit_code == 1, "completed symbols are reported before the process signals a partial failure"

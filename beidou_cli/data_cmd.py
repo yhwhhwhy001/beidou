@@ -235,6 +235,8 @@ def data_metrics(root: str, symbols: str, start: str, end: str, workers: int) ->
         stamp = datetime.fromtimestamp(after / 1000, tz=UTC).isoformat()
         moved = "unchanged" if before[symbol] == after else f"advanced to {stamp}"
         click.echo(f"{symbol}: {rows if rows is not None else store.load(symbol).shape[0]} rows stored, {moved}")
+    if failed:
+        raise click.ClickException(f"metrics archive sync failed for {len(failed)}/{len(wanted)} symbols")
 
 
 def _record_spot_contract(

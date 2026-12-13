@@ -30,7 +30,14 @@ def _bucket(stamp: str) -> int:
 
 
 def _hold(root: Path, kind: str, symbol: str, stamps: list[str]) -> None:
-    frame = pd.DataFrame({"open_time": [_bucket(s) for s in stamps], "symbol": symbol, "sum_open_interest": 1.0})
+    frame = pd.DataFrame(
+        {
+            "open_time": [_bucket(s) for s in stamps],
+            "symbol": symbol,
+            "sum_open_interest": 1.0,
+            "count_long_short_ratio": 1.3,
+        }
+    )
     MetricsStore(root, kind=kind).append(symbol, frame)
 
 

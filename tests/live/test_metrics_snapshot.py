@@ -163,6 +163,23 @@ def test_parity_is_not_fooled_by_float_noise() -> None:
     assert metrics_parity(snapshot, archive)["differing"] == 0
 
 
+def test_empty_values_do_not_count_as_parity_or_extend_its_freshness() -> None:
+    from beidou_data.metrics_snapshot import metrics_parity
+
+    interest = "sum_open_interest"
+    ratio = "count_long_short_ratio"
+    archive = pd.DataFrame({"open_time": [1, 2, 3], interest: [10.0, 20.0, 30.0], ratio: [1.0, 2.0, 3.0]})
+    snapshot = pd.DataFrame({"open_time": [1, 2, 3], interest: [10.0, 20.0, None], ratio: [1.0, None, None]})
+
+    assert metrics_parity(snapshot, archive, columns=[interest, ratio]) == {
+        "overlapping": 2,
+        "differing": 0,
+        "rate": 0.0,
+        "through": 1,
+    }
+    assert metrics_parity(snapshot.assign(**{ratio: None}), archive, columns=[interest, ratio])["rate"] is None
+
+
 # --- the gate now has something to read -----------------------------------------------------------
 
 

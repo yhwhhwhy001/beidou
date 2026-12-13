@@ -8,6 +8,7 @@ from pathlib import Path
 import pandas as pd
 
 from beidou_data.binance_public import KLINE_COLUMNS
+from beidou_data.metrics import normalize_archive_stamps
 
 FUNDING_COLUMNS: tuple[str, ...] = ("funding_time", "funding_rate", "mark_price")
 
@@ -192,11 +193,10 @@ class FundingStore:
 
 
 class MetricsStore:
-    """Binance futures metrics per symbol, in the ONE stamp `beidou_data.metrics` defines (DL-D2).
+    """Binance futures metrics per symbol, read in canonical bucket-open time (DL-D2).
 
-    Same shape as ``FundingStore`` deliberately: one parquet per symbol, append-and-dedupe, total rows
-    returned.  The column that matters is ``open_time`` - never ``create_time`` and never a REST
-    ``timestamp`` - because two names for one instant is how the five-minute look-ahead got in.
+    Archive parquet holds published stamps so ingestion can resume by source day. Snapshot
+    parquet already holds bucket opens. Both expose bucket opens to readers.
     """
 
     def __init__(self, root: str | Path = ".beidou/data", *, kind: str = "metrics") -> None:
@@ -231,9 +231,11 @@ class MetricsStore:
         path = self.path(symbol)
         if not path.exists():
             return pd.DataFrame(columns=["open_time", "symbol"])
-        return pd.read_parquet(path)
+        frame = pd.read_parquet(path)
+        return normalize_archive_stamps(frame) if self._kind == "metrics" else frame
 
     def last_open_time(self, symbol: str) -> int | None:
+        """Return the last stored stamp, in the source day convention for archives."""
         path = self.path(symbol)
         if not path.exists():
             return None
