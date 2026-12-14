@@ -108,18 +108,32 @@ live_check() {
 }
 failed=0
 loop_checks() {
-  local check output diagnostics
+  local check output diagnostics attempt recovered
   diagnostics="$(mktemp)" || { failed=1; echo "[$(stamp)] FAIL check diagnostics creation"; return; }
   for check in status verify; do
-    if output="$(live_check "$check" 2>"$diagnostics")"; then
+    recovered=""
+    for attempt in 1 2; do
+      if output="$(live_check "$check" 2>"$diagnostics")"; then
+        cat "$diagnostics" >&2
+        echo "[$(stamp)] ok   ${PREFIX:-}${check}$(reading "$check" "$output")${recovered}"
+        break
+      fi
       cat "$diagnostics" >&2
-      echo "[$(stamp)] ok   ${PREFIX:-}${check}$(reading "$check" "$output")"
-    else
+      # The verifier already retries each request. Allow a brief interruption to clear before paging.
+      # HTTP failures still follow the client's retry policy. A contribution mismatch pages immediately.
+      if [ "$check" = verify ] && [ "$attempt" = 1 ] && grep -Eq \
+        '^Error: 复算行情读取失败（(ConnectError|ConnectTimeout|ReadError|ReadTimeout|RemoteProtocolError|TimeoutError)）$' \
+        "$diagnostics"; then
+        echo "[$(stamp)] WARN ${PREFIX:-}verify: 公共行情读取失败，45 秒后复验"
+        recovered="（重试后通过）"
+        sleep 45
+        continue
+      fi
       failed=1
-      cat "$diagnostics" >&2
       output="$(printf '%s\n' "$output"; cat "$diagnostics")"
       notify "${PREFIX:-}${check}" "$(echo "$output" | tail -n 3 | tr '\n' ' ')"
-    fi
+      break
+    done
   done
   rm -f "$diagnostics"
 }
