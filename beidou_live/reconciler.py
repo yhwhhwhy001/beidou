@@ -121,7 +121,7 @@ def is_own_order(client_order_id: str) -> bool:
 
 
 async def startup_reconcile(
-    venue: Venue, managed_symbols: Sequence[str], *, cancel_stale_orders: bool = True
+    venue: Venue, managed_symbols: Sequence[str], *, cancel_stale_orders: bool = True, require_agreement: bool = False
 ) -> Snapshot:
     """Exchange positions are the only truth; this loop's own stale orders are cancelled.
 
@@ -131,6 +131,8 @@ async def startup_reconcile(
     remove it without a word.  Orders are filtered by ``is_own_order`` instead of by existence.
     """
     snapshot = await take_snapshot(venue, managed_symbols)
+    if require_agreement and not snapshot.positions_agree():
+        raise RuntimeError("startup account and position endpoints disagree")
     open_orders = await venue.open_orders()
     snapshot.open_orders = list(open_orders)
     if cancel_stale_orders:

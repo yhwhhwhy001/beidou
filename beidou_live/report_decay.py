@@ -804,7 +804,13 @@ def probe_correlation(store: StateStore, probes: Sequence[ProbeParams], *, since
 
 
 def drift_check(
-    store: StateStore, expectations: dict[str, Any], *, window_days: int = 30, bars_per_year: float = 8760.0
+    store: StateStore,
+    expectations: dict[str, Any],
+    *,
+    window_days: int = 30,
+    bars_per_year: float = 8760.0,
+    usdt_only: bool = False,
+    end_ms: int | None = None,
 ) -> dict[str, Any]:
     """Realised trailing Sharpe/drawdown of the USDT equity versus the validation expectation.
 
@@ -821,7 +827,21 @@ def drift_check(
         row
         for row in store.read_jsonl(store.cycles_path)
         if _usdt(row) is not None and row.get("equity") is not None and not row.get("dry_run")
-    ][-(window_days * 24) :]
+    ]
+    step_ms = round(365 * 86_400_000 / bars_per_year)
+    if usdt_only:
+        priced = {int(row["bar_open_ms"]): row for row in cycles if isinstance(row.get("bar_open_ms"), int)}
+        end = max(priced, default=0) if end_ms is None else end_ms
+        stamps = sorted(stamp for stamp in priced if end - window_days * 86_400_000 < stamp <= end)
+        comparable = []
+        for stamp in reversed(stamps):
+            row = priced[stamp]
+            if not math.isclose(float(row["equity"]), float(_usdt(row) or 0.0), rel_tol=1e-9, abs_tol=1e-6):
+                break
+            comparable.append(row)
+        cycles = comparable[::-1]
+    else:
+        cycles = cycles[-(window_days * 24) :]
     if len(cycles) < 48:
         return {"status": "INSUFFICIENT_DATA", "bars": len(cycles)}
     # a bar that absorbed an external cash flow (deposit, demo reset; E-044) is not a return and is skipped
@@ -830,6 +850,7 @@ def drift_check(
             float(_usdt(current) or 0.0) / float(_usdt(previous) or 1.0) - 1.0
             for previous, current in pairwise(cycles)
             if not (current.get("external_flows") or {}).get("rebaselined")
+            and (not usdt_only or current["bar_open_ms"] - previous["bar_open_ms"] == step_ms)
             # M-012: a bar whose host clock jumped re-maps every label, so neither the return into it
             # nor the one out of it is a return between two comparable timestamps
             and not (current.get("clock") or {}).get("jumped")
@@ -846,7 +867,11 @@ def drift_check(
         v["full_sample_max_drawdown"] for v in expectations.values() if v.get("full_sample_max_drawdown") is not None
     ]
     worst_expected_mdd = min(mdds) if mdds else None
-    factor = max(float(row["equity"]) for row in cycles) / max(float(_usdt(row) or 0.0) for row in cycles)
+    factor = (
+        1.0
+        if usdt_only
+        else max(float(row["equity"]) for row in cycles) / max(float(_usdt(row) or 0.0) for row in cycles)
+    )
     bar = worst_expected_mdd * factor if worst_expected_mdd is not None else None
     days = len(returns) / 24.0
     status = "OK"
@@ -874,6 +899,11 @@ def drift_check(
         "validated_drawdown_in_usdt": bar,
         "series": "usdt_equity",
         "reasons": reasons,
+        **(
+            {"bars": len(cycles), "returns_used": len(returns), "as_of_bar_ms": cycles[-1]["bar_open_ms"]}
+            if usdt_only
+            else {}
+        ),
     }
 
 

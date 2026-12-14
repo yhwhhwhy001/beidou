@@ -322,7 +322,11 @@ def _hedged_root(august_dir: Path, root: Path) -> list[str]:
                 {"funding_time": times, "funding_rate": 0.0001 * (index - 1), "mark_price": frame["close"].iloc[0]}
             ),
         )
-    write_spot_map(root, {symbol: SpotMapping(symbol, symbol, 1.0) for symbol in symbols})
+    write_spot_map(
+        root,
+        {symbol: SpotMapping(symbol, symbol, 1.0) for symbol in symbols},
+        {"interval": "1h", "verified_pairs": {symbol: {"spot": symbol, "multiplier": 1.0} for symbol in symbols}},
+    )
     return symbols
 
 

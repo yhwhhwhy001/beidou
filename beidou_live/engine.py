@@ -31,16 +31,17 @@ from beidou_alpha.portfolio import PortfolioParams, asset_vol, enterable, entry_
 from beidou_alpha.registry import MAIN_BOOK, evidence_construction_digest
 from beidou_alpha.signals import get_signal
 from beidou_data.alignment import SPOT_BASIS_COLUMN, Verification, admits_live_signal
+from beidou_exchange.rules import meets_min_notional
 from beidou_governance.policy import Policy, policy_digest, venue_drawdown_ladder
 from beidou_live import deadman, soak
 from beidou_live.account_shape import margin_mode_problems
 from beidou_live.alerts import WebhookAlerts
-from beidou_live.attribution import attribute, external_flows, summarize_income
+from beidou_live.attribution import attribute, external_flows, strategy_shares, summarize_income, usdt_day_flow
 from beidou_live.construction import CONSTRUCTION_PAYLOAD_VERSION
 from beidou_live.demo_recovery import DemoOrders, DemoReconciliationRequired, matches_ack
 from beidou_live.execution import ExecutionReport, execute_order, execution_status
 from beidou_live.exits import ExitOverlay
-from beidou_live.exposure_limits import exposure_refusal
+from beidou_live.exposure_limits import correction_targets, exposure_refusal
 from beidou_live.guards import GuardDecision, GuardParams, describe_guard_reason, evaluate_guards
 from beidou_live.inputs import latest_closes, model_inputs, required_history
 from beidou_live.leverage import VOL_TIERS, by_vol_problems, derive_leverage, plan_leverage, scale_orders_to_margin
@@ -322,6 +323,7 @@ class LiveEngine:
         record_metrics: bool = True,
         journal_demo_orders: bool = False,
         runtime_build: str | None = None,
+        runtime_profile: str | None = None,
         deadman_url: str = "",
         dropped_after: int | None = None,
         order_concurrency: int = 1,
@@ -329,6 +331,7 @@ class LiveEngine:
     ) -> None:
         self.config = config
         self.runtime_build = runtime_build
+        self.runtime_profile = runtime_profile
         if config.leverage_daily_changes and (config.account_gate is not None or config.mainnet_limits is not None):
             raise ValueError("daily leverage scheduling is only supported on Demo")
         if config.mainnet_limits is not None and (config.account_gate is None or order_concurrency != 1):
@@ -380,7 +383,9 @@ class LiveEngine:
         # worse failure than the one the refusal prevents.  So the refusal lives in the store
         # and the exemption is explicit at the call site, rather than the store guessing which
         # caller it has.
-        self.state: LiveState = store.load() if state is None else state
+        self.state: LiveState = (
+            store.load(for_trading=journal_demo_orders or config.mainnet_limits is not None) if state is None else state
+        )
         self.demo_orders = DemoOrders(venue, store, self.state) if journal_demo_orders else None
         if self.state.cycles > 0:  # M-004: this process is a restart, not a first start
             self.state.restarts = self.state.restarts + 1
@@ -446,6 +451,14 @@ class LiveEngine:
         if self.state.stopped_books:  # a probe stopped in an earlier run stays stopped across restarts
             self.model = _without_books(self.model, list(self.state.stopped_books))
 
+    @property
+    def runtime_identity(self) -> dict[str, str]:
+        return {
+            k: value
+            for k, value in (("runtime_build", self.runtime_build), ("runtime_profile", self.runtime_profile))
+            if value is not None
+        }
+
     # --- lifecycle ------------------------------------------------------------
     def strategies_needing_metrics(self) -> list[str]:
         """Which enabled strategies declare they read metrics, under THEIR params.
@@ -496,12 +509,17 @@ class LiveEngine:
         from beidou_data.metrics_snapshot import snapshot_metrics
 
         # Observation is best effort and runs after the order path has finished.
+        progress: dict[str, Any] = {"stored": {}}
+        symbols = self.managed_symbols()
         with checked_submission(None), read_budget(None), read_budget(METRICS_POLL_SECONDS):
             try:
                 async with asyncio.timeout(METRICS_POLL_SECONDS):
-                    return await snapshot_metrics(client, self.metrics_store, self.managed_symbols())
+                    return await snapshot_metrics(client, self.metrics_store, symbols, progress=progress)
             except TimeoutError:
-                return {"stored": {}, "reason": "metrics poll deadline exceeded"}
+                return progress | {
+                    "reason": "metrics poll deadline exceeded",
+                    "unrecorded_symbols": sorted(set(symbols) - set(progress["stored"])),
+                }
 
     def managed_symbols(self) -> list[str]:
         """The universe plus symbols that left it but still hold a position (D-014: exits follow positions)."""
@@ -592,6 +610,7 @@ class LiveEngine:
             )
             if refusal is not None:
                 raise RuntimeError(refusal)
+            raise RuntimeError(f"need metrics for {', '.join(needs)}: the live model input path has no metrics feed")
         # DL-D5 / RISK-G3, in the same place and the same shape as the two refusals above it.  The
         # verification is an attribute rather than a config key on purpose: an operator must not be
         # able to open this gate by editing YAML, because what it asserts is a measurement, and the
@@ -601,6 +620,7 @@ class LiveEngine:
             refusal = spot_refusal(needs_spot=spot_needs, verification=self.spot_verification)
             if refusal is not None:
                 raise RuntimeError(refusal)
+            raise RuntimeError(f"need spot for {', '.join(spot_needs)}: the live model input path has no spot feed")
         margin_probe = getattr(self.venue, "margin_mode", None)
         if callable(margin_probe):
             refusal = margin_mode_refusal(
@@ -617,12 +637,15 @@ class LiveEngine:
         if self.demo_orders is not None:
             # Read outstanding orders before startup is allowed to cancel any.
             await self.demo_orders.recover()
+        account_read_from_ms = self.venue_now_ms()
         snapshot = await startup_reconcile(
             self.venue,
             self.managed_symbols(),
             # a first mainnet start refuses an account with open orders instead of tidying it (AccountGate 2)
             cancel_stale_orders=not self.config.dry_run and not first_gated_start and limits is None,
+            require_agreement=self.demo_orders is not None or gate is not None,
         )
+        account_read_through_ms = self.venue_now_ms()
         if not snapshot.account.can_trade:
             raise RuntimeError("venue reports canTrade=false for this account")
         if gate is not None:
@@ -671,7 +694,7 @@ class LiveEngine:
                         "mainnet startup leverage readback did not match the requested settings"
                     )
             self.state.leverage_reasserted_day = _utc_day(self.clock.now_ms())
-        self._record_day_anchor(snapshot)
+        self._record_day_anchor(snapshot, account_read_from_ms, account_read_through_ms)
         # A3, and it has to be asked HERE: the line below is what makes the watermark non-None again,
         # so by the time `_ingest_income` reads it the evidence of the loss is already gone.
         await self._note_lost_income_watermark()
@@ -689,7 +712,7 @@ class LiveEngine:
                 "leverage": dict(self.state.leverage_set),
                 "history_bars": self.history_bars,
                 "construction": construction_fingerprint(self.config),
-                **({"runtime_build": self.runtime_build} if self.runtime_build else {}),
+                **self.runtime_identity,
                 "registry": registry_digest(self.model),
                 # R9 beside DL-Q0, on the same terms: until a cycle of this process lands, the heartbeat
                 # is the only place that says which RULES it imported.  Gated by the same switch as the
@@ -868,7 +891,7 @@ class LiveEngine:
                 "registry": registry_digest(self.model),
                 **({"governance": policy_digest()} if Policy().record_digest_every_cycle else {}),
                 "construction": construction_fingerprint(self.config)["digest"][:12],
-                **({"runtime_build": self.runtime_build} if self.runtime_build else {}),
+                **self.runtime_identity,
                 # Which process this reading belongs to.  The heartbeat is one file that whoever runs
                 # against this directory overwrites, and the readers of these digests refuse a dry run's
                 # answer for the same reason they skip its cycle rows.
@@ -912,7 +935,7 @@ class LiveEngine:
                     "registry": registry_digest(self.model),
                     **({"governance": policy_digest()} if Policy().record_digest_every_cycle else {}),
                     "construction": construction_fingerprint(self.config)["digest"][:12],
-                    **({"runtime_build": self.runtime_build} if self.runtime_build else {}),
+                    **self.runtime_identity,
                     "dry_run": self.config.dry_run,
                 }
             )
@@ -1001,7 +1024,7 @@ class LiveEngine:
             "bar_open_ms": bar_open_ms,
             "timing": {"started_ms": self.clock.now_ms(), "phase": "universe"},
             "network": network_readings(),
-            **({"runtime_build": self.runtime_build} if self.runtime_build else {}),
+            **self.runtime_identity,
             **soak.no_decisions(),
         }
         self._check_cycle_time(bar_open_ms)
@@ -1010,10 +1033,14 @@ class LiveEngine:
         demo_recovery_blocked = False
         if self.demo_orders is not None:
             self._cycle_record["timing"]["phase"] = "order_recovery"
+            recovering = bool(self.state.demo_order_intents)
             try:
                 await self.demo_orders.recover()
             except DemoReconciliationRequired:
                 demo_recovery_blocked = True
+            finally:
+                if recovering:
+                    self._own_orders = None
         self._cycle_record["timing"]["phase"] = "universe"
         universe_update = await self._maybe_refresh_universe(bar_open_ms)
         self._cycle_record["universe_update"] = universe_update
@@ -1039,20 +1066,22 @@ class LiveEngine:
             timing["phase"] = "snapshot"
             if self.demo_orders is not None or config.mainnet_limits is not None:
                 self.rules = await self.venue.rules()
+            account_read_from_ms = self.venue_now_ms()
             snapshot = await take_snapshot(self.venue, managed)
+            account_read_through_ms = self.venue_now_ms()
         if config.mainnet_limits is not None and self._mainnet_pilot_reason(snapshot.equity) == MAINNET_EQUITY_LIMIT:
             self._check_mainnet_pilot_completion()
         self._cycle_record["timing"]["inputs_ready_ms"] = self.clock.now_ms()
         self._check_cycle_time(bar_open_ms)
         timing["phase"] = "income"
-        self._record_day_anchor(snapshot)
+        self._record_day_anchor(snapshot, account_read_from_ms, account_read_through_ms)
         if config.mainnet_limits is not None:
             self._mainnet_pilot_reason(snapshot.equity)
         self.state.leaving = [symbol for symbol in self.state.leaving if symbol in snapshot.positions]
         flows = (
             {"total": 0.0, "rows": 0, "by_type": {}, "rebaselined": False}
-            if config.dry_run
-            else await self._ingest_income(bar_open_ms, snapshot.equity)
+            if config.dry_run or demo_recovery_blocked
+            else await self._ingest_income(bar_open_ms, snapshot.equity, balance_read_from_ms=account_read_from_ms)
         )
         self._check_cycle_time(bar_open_ms)
         timing["phase"] = "probes_and_risk"
@@ -1153,6 +1182,15 @@ class LiveEngine:
             daily_baseline_required=self._uses_usdt_day_anchor(),
             daily_equity=snapshot.account.usdt_equity if self._uses_usdt_day_anchor() else None,
         )
+        corrections = (
+            correction_targets(snapshot, config.guards, decision.targets, self.sizing_equity(snapshot.equity))
+            if (self.demo_orders is not None or config.mainnet_limits is not None) and not decision.skip_cycle
+            else {}
+        )
+        if corrections:
+            decision.allow_increase = False
+            decision.targets = dict.fromkeys(decision.targets, 0.0) | corrections
+            decision.reasons.append("ACTUAL_LIMIT_CORRECTION")
         record: dict[str, Any] = {
             **self._cycle_record,
             "bar_open_ms": bar_open_ms,
@@ -1309,6 +1347,7 @@ class LiveEngine:
             # first rung's whole 25% before it reached the venue.  The ladder's own state is what
             # lifts the relative band off reductions - the rung is a risk action, not a rebalance.
             deescalating=bool(ladder.get("acting")),
+            mandatory_reductions=corrections.keys(),
         )
         margin_debit = 0.0
         if config.leverage_mode == "by_vol" and decision.allow_increase:
@@ -1316,7 +1355,11 @@ class LiveEngine:
             # so the pre-check reads the settings this cycle's orders will actually meet at the venue.
             record["leverage_tiers"] = await self._retier_leverage(targets, decision.targets, snapshot)
             margin_debit = record["leverage_tiers"].get("margin_debit", 0.0)
-        if orders and (config.mainnet_limits is None or config.mainnet_limits.planned_gross_usdt is None):
+        if (
+            orders
+            and self.demo_orders is None
+            and (config.mainnet_limits is None or config.mainnet_limits.planned_gross_usdt is None)
+        ):
             orders, margin = scale_orders_to_margin(
                 orders,
                 max(0.0, snapshot.available_margin(self.state.leverage_set, config.leverage) - margin_debit),
@@ -1329,7 +1372,12 @@ class LiveEngine:
             skipped.extend(margin.get("dropped", []))
         record["skipped"] = skipped
         reports = await self._execute_orders(
-            orders, record, bar_open_ms=bar_open_ms, decision_closes=decision_closes, snapshot=snapshot
+            orders,
+            record,
+            bar_open_ms=bar_open_ms,
+            decision_closes=decision_closes,
+            snapshot=snapshot,
+            margin_debit=margin_debit,
         )
         if self.demo_orders is not None or config.mainnet_limits is not None:
             checked = await take_snapshot(self.venue, self.managed_symbols()) if reports else snapshot
@@ -1339,7 +1387,18 @@ class LiveEngine:
                 await self.alerts.send(f"北斗实仓风控 {limit_violation}", key="actual-exposure-limit")
             else:
                 self.alerts.clear("actual-exposure-limit")
-        record["rebalance_status"] = "unknown" if any(r.status == "UNKNOWN" for r in reports) else "completed"
+        statuses = {report.status for report in reports}
+        if "UNKNOWN" in statuses:
+            record["rebalance_status"] = "unknown"
+        elif record.get("actual_exposure_limit"):
+            record["rebalance_status"] = "risk_limit"
+        elif statuses == {"REJECTED"}:
+            record["rebalance_status"] = "rejected"
+            await self.alerts.send("北斗本轮委托全部被拒，需核对账户与交易所状态", key="all-orders-rejected")
+        else:
+            record["rebalance_status"] = "completed"
+            if statuses & {"FILLED", "PARTIAL"}:
+                self.alerts.clear("all-orders-rejected")
         if config.mainnet_attended:
             await self._readback_attended_pilot(record)
         elif (
@@ -1352,7 +1411,7 @@ class LiveEngine:
         self._check_mainnet_pilot_completion(record)
         record["quarantined"] = await self._quarantine(reports)
         record["summary"] = _summarize(reports, record["orders"] if config.dry_run else [])
-        if self.deadman_url and not record.get("actual_exposure_limit"):
+        if self.deadman_url and record["rebalance_status"] == "completed":
             # After the orders are out: a ping may take its whole timeout, the rebalance window is about
             # 90 s.  Not in `_finish_cycle`, which a guard-skipped cycle also reaches: nothing traded or
             # exited there, so it is not the OK the service is being told about.
@@ -1423,6 +1482,7 @@ class LiveEngine:
                 # decision bar's close.  Measuring against the mark answered a question M-Q08 does
                 # not ask, and the 10 bps gate it was compared to was a fee-inclusive budget.
                 "decision_close": decision_closes.get(report.order.symbol),
+                **({"close_shares": self._close_shares(report.order)} if report.order.reduce_only else {}),
                 **report.to_dict(),
             }
         )
@@ -1550,6 +1610,8 @@ class LiveEngine:
         try:
             await self._check_attended_pilot_cash_flows()
             snapshot = await take_snapshot(self.venue, self.managed_symbols())
+            if not snapshot.positions_agree():
+                raise MainnetExecutionBlocked("attended pilot account and position endpoints disagree")
             await self._check_mainnet_open_orders()
         except Exception:
             self._latch_mainnet_pilot("MAINNET_PILOT_FINAL_READBACK_FAILED")
@@ -1567,7 +1629,11 @@ class LiveEngine:
     async def _intent_agrees(self, intent: MainnetOrderIntent, ack: OrderAck | None) -> bool:
         if ack is None or not ack.is_terminal:
             return False
-        positions = await self.venue.positions()
+        account, positions = await gather_reads(self.venue.account(), self.venue.positions())
+        if {s: p.qty for s, p in account.positions.items() if p.qty} != {
+            s: p.qty for s, p in positions.items() if p.qty
+        }:
+            return False
         position = positions.get(intent.symbol)
         return intent.agrees_with(ack, position.qty if position else 0.0)
 
@@ -1629,6 +1695,7 @@ class LiveEngine:
                 }
             )
         self._clear_mainnet_intent()
+        self._own_orders = None
         await self.alerts.send(
             f"北斗实盘订单已完成交易所对账，停机开关仍生效：{intent.client_order_id}",
             key="mainnet-order-reconciled",
@@ -1721,6 +1788,7 @@ class LiveEngine:
             order.reduce_only,
             bar_open_ms,
             decision_closes.get(order.symbol),
+            close_shares=self._close_shares(order),
         )
 
         if not order.reduce_only and self.config.mainnet_limits is not None:
@@ -1837,6 +1905,7 @@ class LiveEngine:
         bar_open_ms: int,
         decision_closes: Mapping[str, float],
         snapshot: Snapshot | None = None,
+        margin_debit: float = 0.0,
     ) -> list[ExecutionReport]:
         """Send this bar's orders.  ``order_concurrency`` 1 is the serial loop this has always been.
 
@@ -1884,6 +1953,7 @@ class LiveEngine:
             reports = []
             failure: Exception | None = None
             reductions, increases = split_reductions(orders, snapshot)
+            scaled_increases: dict[str, PlannedOrder] | None = None
             for order in (*reductions, *increases):
                 if order.reduce_only and any(
                     intent.get("symbol") == order.symbol for intent in self.state.demo_order_intents.values()
@@ -1895,8 +1965,45 @@ class LiveEngine:
                     snapshot, ordinary = await gather_reads(
                         take_snapshot(self.venue, self.managed_symbols()), self.venue.open_orders()
                     )
+                    if standing_problem := exposure_refusal(snapshot, self.config.guards):
+                        record.setdefault("skipped", []).append({"symbol": order.symbol, "reason": standing_problem})
+                        continue
+                    available = snapshot.available_margin(self.state.leverage_set, self.config.leverage)
+                    if scaled_increases is None:
+                        sized, margin = scale_orders_to_margin(
+                            increases,
+                            max(0.0, available - margin_debit),
+                            self.state.leverage_set,
+                            self.rules,
+                            buffer=self.config.margin_buffer,
+                            default_leverage=self.config.leverage,
+                        )
+                        scaled_increases = {item.client_order_id: item for item in sized}
+                        record["margin"] = margin
+                        originals = {item.symbol: item for item in increases}
+                        for dropped in margin.get("dropped", []):
+                            reason = exposure_refusal(snapshot, self.config.guards, originals[dropped["symbol"]])
+                            record.setdefault("skipped", []).append(dropped | {"reason": reason or dropped["reason"]})
+                    if order.client_order_id not in scaled_increases:
+                        continue
+                    order = scaled_increases[order.client_order_id]
                     has_algo = getattr(self.venue, "has_open_algo_orders", None)
                     reason = exposure_refusal(snapshot, self.config.guards, order)
+                    held = snapshot.positions.get(order.symbol)
+                    if held is not None and held.qty * order.side.sign < 0:
+                        reason = "DEMO_REDUCTION_NOT_CONFIRMED"
+                    mark = snapshot.prices.get(order.symbol, 0.0)
+                    rule = self.rules.get(order.symbol)
+                    if reason is None and (
+                        rule is None or not meets_min_notional(order.quantity, min(mark, order.price), rule)
+                    ):
+                        reason = "MIN_NOTIONAL"
+                    leverage = self.state.leverage_set.get(order.symbol, self.config.leverage)
+                    if reason is None and (
+                        float(order.quantity) * max(mark, order.price) / max(1, leverage)
+                        > available * (1 - self.config.margin_buffer)
+                    ):
+                        reason = "MARGIN_RECHECK"
                     if reason is None:
                         reason = await self._demo_leverage_refusal(snapshot, order.symbol)
                     if reason is None and (ordinary or not callable(has_algo) or await has_algo()):
@@ -1923,6 +2030,7 @@ class LiveEngine:
                     order.reduce_only,
                     bar_open_ms,
                     decision_closes.get(order.symbol),
+                    close_shares=self._close_shares(order),
                 )
                 try:
                     report = await self.demo_orders.submit(intent, order, self._place)
@@ -2013,8 +2121,10 @@ class LiveEngine:
                 raise DemoReconciliationRequired("Demo exit requires confirmed positions and empty order books")
             reports = await self._flatten_positions(journalled=False)
             after = await read_mainnet_handoff(self.venue)
-            if not after["readback_complete"] or any(
-                after[field] for field in ("positions", "ordinary_open_orders", "conditional_orders_open")
+            if (
+                self.state.demo_order_intents
+                or not after["readback_complete"]
+                or any(after[field] for field in ("positions", "ordinary_open_orders", "conditional_orders_open"))
             ):
                 raise DemoReconciliationRequired("Demo exit could not confirm flat positions and empty order books")
             return reports
@@ -2054,6 +2164,8 @@ class LiveEngine:
     async def _flatten_positions(self, *, journalled: bool) -> list[ExecutionReport]:
         self.rules = await self.venue.rules()
         snapshot = await take_snapshot(self.venue, self.managed_symbols())
+        if not snapshot.positions_agree():
+            raise MainnetExecutionBlocked("account and position endpoints disagree before flatten")
         positions = snapshot.positions | snapshot.foreign_positions
         expected = {symbol: amount(position.qty) for symbol, position in positions.items()}
         reports: list[ExecutionReport] = []
@@ -2116,13 +2228,15 @@ class LiveEngine:
         incident behind it, ``quarantine_after`` is too tight and the rule is what is broken, not the symbol.
         """
         after = self.config.quarantine_after
-        placed = {report.order.symbol for report in reports}
+        successful = {report.order.symbol for report in reports if report.status in ("FILLED", "PARTIAL")}
         rejected = {report.order.symbol for report in reports if report.status == "REJECTED"}
-        if after <= 0 or not rejected or rejected == placed:
+        if after <= 0:
             return []
-        streak = {symbol: count for symbol, count in self.state.reject_streak.items() if symbol not in placed}
-        streak.update({symbol: self.state.reject_streak.get(symbol, 0) + 1 for symbol in rejected})
-        hit = sorted(symbol for symbol, count in streak.items() if count >= after and symbol in self.universe)
+        streak = {symbol: count for symbol, count in self.state.reject_streak.items() if symbol not in successful}
+        isolated = rejected - successful if successful else set()
+        for symbol in isolated:
+            streak[symbol] = streak.get(symbol, 0) + 1
+        hit = sorted(symbol for symbol in isolated if streak[symbol] >= after and symbol in self.universe)
         self.state.reject_streak = {symbol: count for symbol, count in streak.items() if symbol not in hit}
         if hit:
             self.universe = [symbol for symbol in self.universe if symbol not in hit]
@@ -2558,7 +2672,14 @@ class LiveEngine:
         if report.ack is not None and report.ack.order_id:
             self._placed_order_ids().add((report.ack.symbol, str(report.ack.order_id)))
 
-    async def _own_trade_ids(self, since: int, now: int) -> set[tuple[str, str]] | None:
+    def _close_shares(self, order: PlannedOrder) -> dict[str, float] | None:
+        if not order.reduce_only:
+            return None
+        return strategy_shares(self.state.last_contributions, self.config.strategy_weights, order.symbol)
+
+    async def _own_trade_ids(
+        self, since: int, now: int, close_shares: dict[tuple[str, str], dict[str, float]] | None = None
+    ) -> set[tuple[str, str]] | None:
         """Trade ids in the window that came from an order this loop placed (D-032).
 
         An income row names a ``tradeId`` and nothing else about provenance; a userTrades row carries that
@@ -2580,6 +2701,20 @@ class LiveEngine:
                 raise
             return None
         own_orders = self._placed_order_ids()
+        if close_shares is not None and fills:
+            owners = {
+                (str(row["symbol"]), str(row["order_id"])): row["close_shares"]
+                for row in self.store.read_jsonl(self.store.trades_path)
+                if row.get("symbol")
+                and row.get("order_id")
+                and row.get("status") != "UNKNOWN"
+                and isinstance(row.get("close_shares"), dict)
+            }
+            for fill in fills:
+                symbol = str(fill.get("symbol") or "")
+                key = (symbol, str(fill.get("orderId")))
+                if key in owners and fill.get("id") is not None:
+                    close_shares[(symbol, str(fill["id"]))] = owners[key]
         return {
             (symbol, str(fill["id"]))
             for fill in fills
@@ -2648,7 +2783,9 @@ class LiveEngine:
         )
         return fact
 
-    async def _ingest_income(self, bar_open_ms: int, equity: float) -> dict[str, Any]:
+    async def _ingest_income(
+        self, bar_open_ms: int, equity: float, *, balance_read_from_ms: int | None = None
+    ) -> dict[str, Any]:
         """Income rows since the last cycle: strategy attribution plus external cash-flow detection.
 
         Trading income is attributed to the strategies that held the book at
@@ -2702,7 +2839,13 @@ class LiveEngine:
                 self._latch_mainnet_pilot("MAINNET_PILOT_INCOME_CLOCK_MISMATCH")
             logger.warning("income watermark is %d ms ahead of the clock; skipping ingestion this cycle", skew)
             return {"total": 0.0, "rows": 0, "by_type": {}, "rebaselined": False, "clock_skew_ms": skew}
-        rows = await self.venue.income(since, now)
+        fetched = await self.venue.income(since, now)
+        anchor = self.state.day_start_observed_ms
+        day_flow = (
+            usdt_day_flow(fetched, anchor, since, self.state.day_start_observed_from_ms, balance_read_from_ms)
+            if self._uses_usdt_day_anchor() and anchor is not None
+            else 0.0
+        )
         seen = {
             event
             for record in self.store.read_jsonl(self.store.attribution_path)
@@ -2724,8 +2867,8 @@ class LiveEngine:
             seen.add(key)
             return True
 
-        rows = [row for row in rows if row.get("incomeType") != "FUNDING_FEE" and unseen(row)]
-        flows = external_flows(rows)
+        rows = [row for row in fetched if row.get("incomeType") != "FUNDING_FEE" and unseen(row)]
+        flows = external_flows(rows, asset="USDT" if self._uses_usdt_day_anchor() else None)
         if self.config.mainnet_limits is not None and flows["rows"]:
             self._latch_mainnet_pilot("MAINNET_PILOT_EXTERNAL_CASH_FLOW")
         late, current, window = await self._settled_funding(since, now)
@@ -2740,10 +2883,17 @@ class LiveEngine:
             records.append(late_record | {"venue_income_ids": [key for row in late if (key := event_key(row))]})
         # Every other type exactly as before; this window's own FUNDING_FEE rows are the lagged one's.
         charged = [row for row in rows if row.get("incomeType") != "FUNDING_FEE"] + current
-        if charged and self.state.last_contributions:
-            own_trade_ids = await self._own_trade_ids(since, now)
+        if charged and (
+            self.state.last_contributions or self.demo_orders is not None or self.config.mainnet_limits is not None
+        ):
+            close_shares: dict[tuple[str, str], dict[str, float]] = {}
+            own_trade_ids = await self._own_trade_ids(since, now, close_shares)
             result = attribute(
-                charged, self.state.last_contributions, self.config.strategy_weights, own_trade_ids=own_trade_ids
+                charged,
+                self.state.last_contributions,
+                self.config.strategy_weights,
+                own_trade_ids=own_trade_ids,
+                close_shares=close_shares,
             )
             foreign = result["foreign"]
             if foreign["rows"]:
@@ -2779,25 +2929,30 @@ class LiveEngine:
             self.state.last_funding_ms = window["until_ms"]
         self.state.income_prev_contributions = {k: dict(v) for k, v in self.state.last_contributions.items()}
         self.state.income_prev_bar_ms = self.state.last_bar_ms or bar_open_ms
+        if self._uses_usdt_day_anchor() and self.state.day_start_equity is not None:
+            base = self.state.day_start_equity
+            if day_flow is None or not math.isfinite(base + day_flow) or base + day_flow <= 0:
+                self.state.day_start_equity = None
+                flows["day_baseline_unverified"] = True
+            elif day_flow:
+                self.state.day_start_equity += day_flow
+                flows["day_start_adjustment_usdt"] = day_flow
         if flows["rows"] > 0:
             flows["rebaselined"] = True
             logger.warning(
-                "external cash flow %+.2f over %d row(s) %s since %s; day start and high-water mark re-based to %.2f",
+                "external cash flow %+.2f over %d row(s) %s since %s; current equity %.2f",
                 flows["total"],
                 flows["rows"],
                 flows["by_type"],
                 datetime.fromtimestamp(since / 1000, tz=UTC).isoformat(timespec="seconds"),
                 equity,
             )
-            if self._uses_usdt_day_anchor():
-                if self.state.day_start_equity is not None:
-                    self.state.day_start_equity += float(flows["total"])
-            else:
+            if not self._uses_usdt_day_anchor():
                 self.state.day_start_equity = equity
             self.state.equity_hwm = equity
             await self.alerts.send(
                 f"北斗外部资金变动 {flows['total']:+.2f} USDT（{flows['rows']} 条流水 {flows['by_type']}）；"
-                f"日初权益与高水位已重置为 {equity:.2f}"
+                f"当前权益 {equity:.2f}，日初基线 {self.state.day_start_equity}"
             )
         if lost is not None:
             flows["watermark_lost"] = lost
@@ -3103,6 +3258,8 @@ class LiveEngine:
         self.store.heartbeat(
             {
                 "phase": "SKIPPED" if record["skip"] else "OK",
+                "rebalance_status": record.get("rebalance_status"),
+                "actual_exposure_limit": record.get("actual_exposure_limit"),
                 "bar_open_ms": record["bar_open_ms"],
                 "equity": record["equity"],
                 "orders": len(record["orders"]),
@@ -3118,7 +3275,7 @@ class LiveEngine:
                 "registry": registry_digest(self.model),
                 "probes": {str(p["book"]): str(p["status"]) for p in (record.get("probes") or [])},
                 "next_bar_close_ms": int(record["bar_open_ms"]) + 2 * self.config.interval_ms,
-                **({"runtime_build": self.runtime_build} if self.runtime_build else {}),
+                **self.runtime_identity,
                 "dry_run": self.config.dry_run,
             }
         )
@@ -3126,8 +3283,10 @@ class LiveEngine:
     def _uses_usdt_day_anchor(self) -> bool:
         return self.config.mainnet_limits is None and self.config.guards.max_gross_denominator == "usdt_equity"
 
-    def _record_day_anchor(self, snapshot: Snapshot) -> None:
-        now = self.venue_now_ms()
+    def _record_day_anchor(
+        self, snapshot: Snapshot, observed_from_ms: int | None = None, observed_through_ms: int | None = None
+    ) -> None:
+        now = self.venue_now_ms() if observed_through_ms is None else observed_through_ms
         if not self._uses_usdt_day_anchor():
             self._roll_day(now, snapshot.equity)
             return
@@ -3137,6 +3296,7 @@ class LiveEngine:
         self.state.day = day
         self.state.day_start_equity = None
         self.state.day_start_observed_ms = None
+        self.state.day_start_observed_from_ms = None
         usdt = snapshot.account.usdt_equity
         if now % 86_400_000 > 120_000:
             for row in reversed(self.store.read_jsonl(self.store.cycles_path)):
@@ -3147,10 +3307,20 @@ class LiveEngine:
                 past = (row.get("collateral") or {}).get("usdt_equity")
                 if not row.get("dry_run") and observed % 86_400_000 <= 120_000 and isinstance(past, (int, float)):
                     now, usdt = observed, float(past)
+                    observed_from_ms = observed - observed % 86_400_000
                     break
-        if now % 86_400_000 <= 120_000 and usdt is not None and math.isfinite(usdt) and usdt > 0:
+        start = now if observed_from_ms is None else observed_from_ms
+        if (
+            _utc_day(start) == day
+            and start <= now
+            and now % 86_400_000 <= 120_000
+            and usdt is not None
+            and math.isfinite(usdt)
+            and usdt > 0
+        ):
             self.state.day_start_equity = usdt
             self.state.day_start_observed_ms = now
+            self.state.day_start_observed_from_ms = start
 
     def _roll_day(self, now_ms: int, equity: float) -> None:
         day = datetime.fromtimestamp(now_ms / 1000, tz=UTC).strftime("%Y-%m-%d")

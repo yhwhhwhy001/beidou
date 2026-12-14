@@ -56,16 +56,26 @@ def test_paper_needs_no_arming(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     profile = yaml.safe_load(Path(PROFILE).read_text(encoding="utf-8"))
     profile["market_data"]["rest_url"] = UNREACHABLE
     profile["paths"] = {"state_dir": str(tmp_path / "live"), "reports_dir": str(tmp_path / "reports")}
+    profile["alerts"] = {"webhook_url": "https://example.invalid/demo"}
     profile_path = tmp_path / "profile.yaml"
     profile_path.write_text(yaml.safe_dump(profile), encoding="utf-8")
     monkeypatch.setattr(live_cmd, "_paper_venue", paper_venue_from())
+    engine = live_cmd.LiveEngine
+
+    def build_engine(config, **kwargs):
+        assert not kwargs["alerts"].enabled
+        assert config.kill_switch_path == tmp_path / "paper" / "KILL_SWITCH"
+        assert config.kill_switch_paths == ()
+        return engine(config, **kwargs)
+
+    monkeypatch.setattr(live_cmd, "LiveEngine", build_engine)
 
     result = CliRunner().invoke(
         main,
         ["live", "run", "--profile", str(profile_path), "--paper", "--cycles", "0", "--symbols", "BTCUSDT"],
     )
 
-    assert result.exit_code == 0, result.output
+    assert result.exit_code == 0, (result.output, result.exception)
     assert "--armed" not in result.output
 
 

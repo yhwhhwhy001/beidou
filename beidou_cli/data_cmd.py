@@ -337,7 +337,6 @@ def data_spot(universe_path: str, root: str, symbols: str, interval: str, start:
     with SpotClient(spot_url) as client, ArchiveClient() as archive:
         now_ms = client.server_time_ms()
         mappings = map_universe(wanted, client.listed_symbols())
-        write_spot_map(root, mappings, {"measured_at_ms": now_ms, "interval": interval})
         absent = sorted(perp for perp, mapping in mappings.items() if not mapping.exists)
         click.echo(f"spot legs: {len(wanted) - len(absent)}/{len(wanted)} mapped, {len(absent)} with no spot listing")
         if absent:
@@ -359,6 +358,7 @@ def data_spot(universe_path: str, root: str, symbols: str, interval: str, start:
             scale = "" if mapping.multiplier == 1.0 else f" x{mapping.multiplier:g}"
             click.echo(f"{perp} -> {mapping.spot}{scale}: {report.total_rows} rows{note} {'; '.join(report.errors)}")
         _record_spot_contract(mappings, root=root, interval=interval, now_ms=now_ms, archive=archive, public=client)
+    verified: dict[str, dict[str, Any]] = {}
     for perp, mapping in sorted(mappings.items()):
         if mapping.spot is None:
             continue
@@ -371,11 +371,14 @@ def data_spot(universe_path: str, root: str, symbols: str, interval: str, start:
             click.echo(f"{perp}/{mapping.spot}: alignment not measured ({exc})")
             continue
         evidence = measure_alignment(*frames, mapping=mapping, interval_ms=interval_ms(interval))
+        if evidence.aligned:
+            verified[perp] = {"spot": mapping.spot, "multiplier": mapping.multiplier}
         verdict = "OK" if evidence.aligned else f"REFUSED ({evidence.reason})"
         click.echo(
             f"{perp}/{mapping.spot}: overlap={evidence.overlap_bars} lag={evidence.best_lag_bars:+d} "
             f"median|log ratio|={evidence.median_abs_log_ratio:.5f} p95={evidence.p95_abs_log_ratio:.5f} {verdict}"
         )
+    write_spot_map(root, mappings, {"measured_at_ms": now_ms, "interval": interval, "verified_pairs": verified})
 
 
 @data.command("status")

@@ -74,3 +74,39 @@ async def test_paper_income_is_replayable_after_a_close_and_restart(tmp_path: Pa
     assert sum(row["income"] for row in rows) == pytest.approx((await restarted.account()).wallet_balance - 10_000)
     assert rows == await restarted.income(0, 20)
     assert not await restarted.income(10, 20)
+
+
+async def test_paper_same_millisecond_fill_is_new_income_after_restart(tmp_path: Path) -> None:
+    path = tmp_path / "paper.json"
+    venue = PaperVenue(rules=DEFAULT_RULES, state_path=path, now_ms=lambda: 10)
+    assert await venue.income(0, 10) == []
+    venue.mark({"ETHUSDT": 2_000.0})
+    await venue.place_order(OrderRequest("ETHUSDT", Side.SELL, Decimal("0.05"), "after-read"))
+    restarted = PaperVenue(rules=DEFAULT_RULES, state_path=path, now_ms=lambda: 11)
+    assert [(row["time"], row["income"]) for row in await restarted.income(10, 11)] == [(11, -0.05)]
+    assert not await restarted.income(11, 12)
+
+
+async def test_paper_save_failure_cannot_report_an_unpersisted_fill(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "paper.json"
+    venue = PaperVenue(rules=DEFAULT_RULES, state_path=path)
+    venue.mark({"ETHUSDT": 2_000.0})
+    venue.save()
+    original = path.read_bytes()
+    request = OrderRequest("ETHUSDT", Side.SELL, Decimal("0.05"), "retry-safe")
+
+    def fail_save() -> None:
+        raise OSError("wallet write failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(venue, "save", fail_save)
+        with pytest.raises(OSError, match="wallet write failed"):
+            await venue.place_order(request)
+        assert await venue.query_order("ETHUSDT", request.client_order_id) is None
+        assert await venue.positions() == {}
+        assert venue.income_log == []
+        assert venue.balance == venue.initial_balance
+        assert path.read_bytes() == original
+    assert (await venue.place_order(request)).order_id == "1"

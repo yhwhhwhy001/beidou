@@ -325,7 +325,11 @@ def research_validate(
             membership, lifecycle = apply_terminal_bars(panel, membership, json.loads(pit_lifecycle.read_bytes()))
         except (OSError, ValueError) as exc:
             raise click.ClickException(str(exc)) from exc
-    coverage = pit_coverage(panel, membership) if membership is not None else None
+    coverage = (
+        pit_coverage(panel, membership, expected_symbols=chosen if symbols else membership.columns.tolist())
+        if membership is not None
+        else None
+    )
     if coverage is not None and lifecycle is not None:
         coverage["terminal_bars"] = lifecycle
     if require_complete_pit and coverage is None:

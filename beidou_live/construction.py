@@ -15,7 +15,10 @@ its own has no cycle to dodge: nothing here imports the engine.
 from __future__ import annotations
 
 import hashlib
+import json
+from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
 # The field set `construction_fingerprint` hashes.  Bumped whenever a key is added or removed, and
 # reported OUTSIDE the hash so that bumping it does not itself move the digest - inside, the version
@@ -229,3 +232,16 @@ def runtime_source_digest() -> str:
         digest.update(b"\0")
         digest.update(hashlib.sha256(path.read_bytes()).digest())
     return digest.hexdigest()
+
+
+def runtime_profile_digest(profile: Mapping[str, Any], root: Path | None = None) -> str:
+    """Fingerprint runtime inputs that are deliberately outside the strategy construction."""
+    base = root if root is not None else Path(__file__).resolve().parents[1]
+    payload = dict(profile)
+    alerts = payload.get("alerts") or {}
+    payload["alerts"] = {k: bool(v) if "url" in k else v for k, v in alerts.items()}
+    payload["source_files"] = {}
+    for name in ("registry", "costs", "universe", "requirements.lock"):
+        path = base / str(profile.get(name, name))
+        payload["source_files"][name] = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()

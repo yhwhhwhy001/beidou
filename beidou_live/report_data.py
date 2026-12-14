@@ -237,14 +237,66 @@ def snapshot_lag(rows: Sequence[Mapping[str, Any]], interval_ms: int, period_ms:
     runs after the cycle's targets (`LiveEngine.run_cycle`), about 30 s past the close, so 0 means REST had
     already published research's bucket and 1 means it had not.  No decision reads metrics yet.
     """
-    polled = [row for row in rows if (row.get("metrics_snapshot") or {}).get("newest_open_ms") and "bar_open_ms" in row]
+    recent = [
+        row
+        for row in rows
+        if "bar_open_ms" in row
+        and (
+            (reading := row.get("metrics_snapshot") or {}).get("newest_open_ms")
+            or reading.get("error")
+            or reading.get("reason") == "metrics poll deadline exceeded"
+        )
+    ][-SNAPSHOT_LAG_CYCLES:]
+    failed = sum(bool(row["metrics_snapshot"].get("reason") or row["metrics_snapshot"].get("error")) for row in recent)
+    measured = 0
     counts: dict[str, dict[str, int]] = {}
-    for row in polled[-SNAPSHOT_LAG_CYCLES:]:
+    for row in recent:
         close = int(row["bar_open_ms"]) + interval_ms
-        for page, (oldest, _freshest) in row["metrics_snapshot"]["newest_open_ms"].items():
+        spans = row["metrics_snapshot"].get("newest_open_ms") or {}
+        measured += bool(spans)
+        for page, (oldest, _freshest) in spans.items():
             lag = str((close - (int(oldest) + period_ms)) // period_ms)
             counts.setdefault(page, {})[lag] = counts.get(page, {}).get(lag, 0) + 1
-    return {"cycles": min(len(polled), SNAPSHOT_LAG_CYCLES), "by_page": counts}
+    return {
+        "cycles": measured,
+        "by_page": counts,
+        **({"attempted": len(recent), "incomplete": failed} if failed else {}),
+    }
+
+
+def pit_membership_readback(rows: Sequence[Mapping[str, Any]], data_root: str | Path, day: str) -> dict[str, Any]:
+    """Compare recorded runtime selections with research membership for the same UTC dates."""
+    try:
+        frame = pd.read_parquet(Path(data_root) / "membership.parquet")
+    except (OSError, ValueError):
+        return {"status": "PIT 成员表无法读取"}
+    decisions = {
+        str(update["day"]): set(row["universe"])
+        for row in rows
+        if (update := row.get("universe_update"))
+        and update.get("day")
+        and str(update["day"]) <= day
+        and row.get("universe")
+    }
+    comparisons = []
+    for date, membership in frame.iterrows():
+        utc_day = pd.Timestamp(str(date)).date().isoformat()
+        if utc_day not in decisions:
+            continue
+        research = set(membership.index[membership.fillna(False).astype(bool)])
+        actual = decisions[utc_day]
+        comparisons.append((utc_day, sorted(actual - research), sorted(research - actual)))
+    comparisons = comparisons[-30:]
+    if not comparisons:
+        return {"status": "无同日可比刷新"}
+    latest, runtime_only, research_only = comparisons[-1]
+    return {
+        "paired_dates": len(comparisons),
+        "different_dates": sum(bool(live or pit) for _, live, pit in comparisons),
+        "last_paired_date": latest,
+        "runtime_only": runtime_only,
+        "research_only": research_only,
+    }
 
 
 def _families(
@@ -325,6 +377,9 @@ def _data_family_lines(block: Mapping[str, Any]) -> dict[str, Any]:
         if lag.get("cycles")
         else "还没有读数：周期行里没有 newest_open_ms，载入它的那次重启之后才开始记"
     )
+    if lag.get("incomplete"):
+        lines["快照采集缺口"] = f"最近 {lag['attempted']} 次尝试中 {lag['incomplete']} 次超时或部分失败"
+    lines["实时接入"] = "当前实时模型输入未接入附加指标和现货。覆盖量达标后仍须验证输入链路。"
     lines["口径"] = (
         f"覆盖是启动门的 live_coverage_bars：{block['symbols']} 个 managed symbol 里最薄的一个，5m 桶折成 bar；"
         "括号里只数本列有值的桶，不进判定。需要是门交给 metrics_refusal 的 required_bars，"

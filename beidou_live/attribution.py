@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping
+from math import fsum, isfinite
 from typing import Any
 
 # DL-X1 / T-X1-3: INSURANCE_CLEAR is the liquidation clearance fee.  It was not in this tuple, so
@@ -44,14 +45,14 @@ def summarize_income(rows: list[dict[str, Any]]) -> dict[str, dict[str, float]]:
     return out
 
 
-def external_flows(rows: list[dict[str, Any]]) -> dict[str, Any]:
+def external_flows(rows: list[dict[str, Any]], *, asset: str | None = None) -> dict[str, Any]:
     """Sum of non-trading cash flows in ``rows``: ``{"total", "rows", "by_type"}`` (zero when there are none)."""
     total = 0.0
     count = 0
     by_type: dict[str, float] = {}
     for row in rows:
         kind = str(row.get("incomeType", ""))
-        if kind not in EXTERNAL_FLOW_TYPES:
+        if kind not in EXTERNAL_FLOW_TYPES or (asset is not None and str(row.get("asset", "")).upper() != asset):
             continue
         try:
             amount = float(row.get("income", 0.0))
@@ -61,6 +62,50 @@ def external_flows(rows: list[dict[str, Any]]) -> dict[str, Any]:
         count += 1
         by_type[kind] = by_type.get(kind, 0.0) + amount
     return {"total": total, "rows": count, "by_type": by_type}
+
+
+def usdt_day_flow(
+    rows: list[dict[str, Any]],
+    anchor_ms: int,
+    since_ms: int,
+    observed_from_ms: int | None = None,
+    balance_read_from_ms: int | None = None,
+) -> float | None:
+    """Cash added after the balance observation, excluding the previous inclusive cursor."""
+    amounts: list[float] = []
+    seen: dict[tuple[Any, ...], float] = {}
+    for row in rows:
+        if row.get("incomeType") not in EXTERNAL_FLOW_TYPES:
+            continue
+        asset = row.get("asset")
+        if not isinstance(asset, str) or not asset:
+            return None
+        if asset.upper() != "USDT":
+            continue
+        stamp = row.get("time")
+        if (
+            type(stamp) is not int
+            or (observed_from_ms if observed_from_ms is not None else anchor_ms) <= stamp <= anchor_ms
+        ):
+            return None
+        if stamp < anchor_ms or stamp <= since_ms:
+            continue
+        if balance_read_from_ms is not None and stamp >= balance_read_from_ms:
+            return None
+        try:
+            value = float(row["income"])
+        except (KeyError, ValueError, TypeError):
+            return None
+        if not isfinite(value) or row.get("tranId") is None:
+            return None
+        key = (str(row["tranId"]), row.get("incomeType"), row.get("symbol"), stamp)
+        if key in seen:
+            if seen[key] != value:
+                return None
+        else:
+            seen[key] = value
+            amounts.append(value)
+    return fsum(amounts)
 
 
 # D-044: how small the net exposure may get, as a fraction of the gross, before a symbol stops being
@@ -144,6 +189,7 @@ def attribute(
     strategy_weights: Mapping[str, float],
     *,
     own_trade_ids: Collection[str] | Collection[tuple[str, str]] | None = None,
+    close_shares: Mapping[tuple[str, str], Mapping[str, float]] | None = None,
 ) -> dict[str, Any]:
     """``own_trade_ids``: when given, fills outside it are reported under ``foreign`` and kept out of
     ``by_strategy`` / ``by_symbol`` / ``total`` (D-032).  ``None`` attributes everything, as before.
@@ -158,20 +204,39 @@ def attribute(
     by_strategy: dict[str, float] = {}
     unattributed = 0.0
     cancelled: dict[str, float] = {}
-    for symbol, bucket in by_symbol.items():
+    remaining = {symbol: bucket["total"] for symbol, bucket in by_symbol.items()}
+    for row in rows if close_shares else ():
+        if row.get("incomeType") not in {"REALIZED_PNL", "COMMISSION"}:
+            continue
+        symbol = str(row.get("symbol") or "ACCOUNT")
+        owner = close_shares.get((symbol, str(row.get("tradeId") or ""))) if close_shares is not None else None
+        if owner is None:
+            continue
+        try:
+            value = float(row["income"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        remaining[symbol] -= value
+        if not owner:
+            unattributed += value
+        for strategy, share in owner.items():
+            by_strategy[strategy] = by_strategy.get(strategy, 0.0) + share * value
+    for symbol, value in remaining.items():
+        if not value:
+            continue
         shares = strategy_shares(contributions, strategy_weights, symbol)
         if not shares:
-            unattributed += bucket["total"]
+            unattributed += value
             # Two ways to have no owner, kept apart.  Nobody held it (a foreign symbol, or a bar with
             # no contributions at all) is an absence; the legs cancelling is a symbol this book DID
             # hold, from both sides, closely enough that no split of it is meaningful.  Only the
             # second is a fact about the strategies, and folding it into a single `unattributed`
             # would hide exactly the bars where the sleeves are fighting each other.
             if any(contrib.get(symbol) for contrib in contributions.values()):
-                cancelled[symbol] = bucket["total"]
+                cancelled[symbol] = value
             continue
         for strategy, share in shares.items():
-            by_strategy[strategy] = by_strategy.get(strategy, 0.0) + share * bucket["total"]
+            by_strategy[strategy] = by_strategy.get(strategy, 0.0) + share * value
     foreign_by_symbol = summarize_income(foreign_rows)
     return {
         "basis": ATTRIBUTION_BASIS,

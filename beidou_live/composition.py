@@ -130,7 +130,12 @@ def load_panel(
         else None
     )
     metrics = _metrics_columns(metrics_store, panel, interval) if metrics_store is not None else None
-    spot = _spot_columns(spot_store, panel, spot_map or read_spot_map(spot_store.root)) if spot_store else None
+    spot = None
+    if spot_store is not None:
+        mappings = (
+            spot_map if spot_map is not None else read_spot_map(spot_store.root, verified_only=True, interval=interval)
+        )
+        spot = _spot_columns(spot_store, panel, mappings)
     return Panel.from_frames(frames, interval=interval, funding=funding, metrics=metrics, spot=spot)
 
 

@@ -45,63 +45,59 @@ async def snapshot_metrics(
     period: str = "5m",
     limit: int = 12,
     concurrency: int = 6,
+    progress: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Record the metrics buckets this loop could read, symbol by symbol.
-
-    Best-effort by contract, like every other instrument in the cycle: collecting data may never be
-    the reason a book stops trading, so a failure is returned in the result rather than raised.
-    """
+    """Persist each completed symbol while other symbols are still fetching."""
     step = period_ms(period)
-    stored: dict[str, int] = {}
+    result: dict[str, Any] = {} if progress is None else progress
+    stored: dict[str, int] = result.setdefault("stored", {})
     missing: dict[str, list[str]] = {}
-    # Five endpoints x eighteen symbols is ninety requests, and serially that measured 28.6s against a
-    # cycle that takes about twenty - which would push every rebalance a half-minute later and move
-    # M-Q08's own reference (adverse fill vs the DECISION CLOSE) by that much.  Bounded rather than
-    # unbounded: this runs beside the loop's own market-data fetches on a proxy path that intermittently
-    # 503s, and a burst of ninety is how a shared route starts refusing the requests that matter.
+    errors: dict[str, list[str]] = {}
+    spans: dict[str, list[int]] = {}
     gate = asyncio.Semaphore(concurrency)
 
-    async def one(symbol: str) -> tuple[str, pd.DataFrame | None, list[str], dict[str, int]]:
+    async def one(symbol: str) -> None:
         frame: pd.DataFrame | None = None
         absent: list[str] = []
         newest: dict[str, int] = {}
         for path, mapping in REST_SOURCES:
-            async with gate:
-                rows = await client.get(path, {"symbol": symbol, "period": period, "limit": int(limit)})
-            if not rows:
-                # Recorded per endpoint rather than folded into the row count: an endpoint that stops
-                # answering leaves its columns NaN, and NaN in this store is exactly what
-                # `metrics_parity` cannot see (it skips NaN pairs and calls that agreement).
-                absent.append(path.rsplit("/", 1)[-1])
+            name = path.rsplit("/", 1)[-1]
+            try:
+                async with gate:
+                    rows = await client.get(path, {"symbol": symbol, "period": period, "limit": int(limit)})
+                page = parse_rest_rows(
+                    rows or [], step, mapping, symbol=symbol, stamp_offset_ms=rest_stamp_offset_ms(path, step)
+                )
+            except Exception as exc:
+                absent.append(name)
+                errors.setdefault(symbol, []).append(f"{name}: {type(exc).__name__}")
                 continue
-            page = parse_rest_rows(rows, step, mapping, symbol=symbol, stamp_offset_ms=rest_stamp_offset_ms(path, step))
-            if not page.empty:
-                newest[path.rsplit("/", 1)[-1]] = int(page["open_time"].max())
+            if page.empty:
+                absent.append(name)
+                continue
+            newest[name] = int(page["open_time"].max())
             frame = page if frame is None else _merge(frame, page, mapping.values())
-        return symbol, frame, absent, newest
-
-    # Per page, the oldest and the freshest newest-bucket OPEN across the symbols polled: how far behind the
-    # bar close REST was when the loop asked (`beidou_live.report_data.snapshot_lag`).  Research aligns a bar
-    # to the bucket closing AT its close; `alignment.METRICS` says the latency past that belongs in a report.
-    spans: dict[str, list[int]] = {}
-    try:
-        for symbol, frame, absent, newest in await asyncio.gather(*(one(symbol) for symbol in symbols)):
+        if absent:
+            result["missing"] = missing
+            missing[symbol] = absent
+        if frame is not None:
+            try:
+                stored[symbol] = store.append(symbol, frame)
+            except Exception as exc:
+                errors.setdefault(symbol, []).append(f"store: {type(exc).__name__}")
+                return
+            result["newest_open_ms"] = spans
             for name, opened in newest.items():
                 low, high = spans.get(name, [opened, opened])
                 spans[name] = [min(low, opened), max(high, opened)]
-            if absent:
-                missing[symbol] = absent
-            if frame is not None:
-                # The store is read-modify-write per symbol, so the writes stay serial here even though
-                # the fetches did not (DL-Q6: two writers can publish a file one was still writing).
-                stored[symbol] = store.append(symbol, frame)
-    except Exception as exc:
-        return {"stored": stored, "missing": missing, "error": f"{type(exc).__name__}: {exc}"}
-    return {
-        "stored": stored,
-        **({"missing": missing} if missing else {}),
-        **({"newest_open_ms": spans} if spans else {}),
-    }
+
+    try:
+        await asyncio.gather(*(one(symbol) for symbol in dict.fromkeys(symbols)))
+    finally:
+        if errors:
+            result["errors"] = errors
+            result["error"] = next(iter(errors.values()))[0].split(": ", 1)[1] + ": metrics poll incomplete"
+    return result
 
 
 def _merge(frame: pd.DataFrame, page: pd.DataFrame, columns: Any) -> pd.DataFrame:

@@ -12,18 +12,42 @@ account's equity and positions.
 
 from __future__ import annotations
 
+import gzip
 import json
 import os
+import shutil
 import tarfile
+import tempfile
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
+from beidou_live.state import StateStore, StateUnreadable
+
 BACKUP_KEEP = 14
 REPOSITORY = Path(__file__).resolve().parents[1]
+_RECORD_FILES = {
+    "state.json",
+    "heartbeat.json",
+    "cycles.jsonl",
+    "trades.jsonl",
+    "attribution.jsonl",
+    "mainnet-handoff.jsonl",
+}
+_REQUIRED_FILES = {"state.json", "cycles.jsonl"}
 
 
 class BackupRefused(ValueError):
-    """The copy was not attempted: it would land in the repository, or there is no record to copy."""
+    """The archive cannot be written or staged safely."""
+
+
+@dataclass(frozen=True)
+class RestoreStage:
+    directory: Path
+    ledger_rows: dict[str, int]
+    pending_demo_orders: int
+    pending_mainnet_order: bool
+    unknown_trade_rows: int
 
 
 def write_backup(source: Path, target: Path, keep: int = BACKUP_KEEP, *, now: datetime | None = None) -> Path:
@@ -75,4 +99,84 @@ def write_backup(source: Path, target: Path, keep: int = BACKUP_KEEP, *, now: da
     return target / name
 
 
-__all__ = ["BACKUP_KEEP", "BackupRefused", "write_backup"]
+def stage_restore(archive_path: Path, parent: Path) -> RestoreStage:
+    """Validate and restore to a new private directory for offline inspection and later reconciliation."""
+    parent = parent.resolve()
+    if parent.is_relative_to(REPOSITORY):
+        raise BackupRefused("restore staging directory must be outside the repository")
+    directory = Path(tempfile.mkdtemp(prefix="beidou-restore-", dir=parent))
+    complete = False
+    try:
+        _copy_record(archive_path, directory)
+        store = StateStore(directory)
+        state = store.load(for_trading=True)
+        ledgers = {
+            str(path.relative_to(directory)): store.read_jsonl(path) for path in sorted(directory.rglob("*.jsonl"))
+        }
+        if state.last_bar_ms is None or not any(
+            row.get("bar_open_ms") == state.last_bar_ms and isinstance(row.get("contributions"), dict)
+            for row in ledgers["cycles.jsonl"]
+        ):
+            raise BackupRefused("archive state does not identify a completed cycle in its ledger")
+        for path in directory.rglob("*.json"):
+            if not isinstance(json.loads(path.read_bytes()), dict):
+                raise BackupRefused(f"invalid {path.name} in archive")
+        if any(
+            not isinstance(intent, dict) or intent.get("client_order_id") != key
+            for key, intent in state.demo_order_intents.items()
+        ):
+            raise BackupRefused("archive has an invalid Demo order-intent identifier")
+        result = RestoreStage(
+            directory,
+            {name: len(rows) for name, rows in ledgers.items()},
+            len(state.demo_order_intents),
+            bool(state.mainnet_order_intent),
+            sum(
+                row.get("status") == "UNKNOWN"
+                for name, rows in ledgers.items()
+                if name.endswith("trades.jsonl")
+                for row in rows
+            ),
+        )
+        complete = True
+        return result
+    except BackupRefused:
+        raise
+    except (OSError, EOFError, tarfile.TarError, StateUnreadable, ValueError) as exc:
+        raise BackupRefused(str(exc)) from exc
+    finally:
+        if not complete:
+            shutil.rmtree(directory)
+
+
+def _copy_record(archive_path: Path, directory: Path) -> None:
+    roots = {"live", "live/emergency-exit"}
+    allowed = {f"{root}/{name}" for root in roots for name in _RECORD_FILES}
+    seen: set[str] = set()
+    with gzip.open(archive_path, "rb") as compressed:
+        with tarfile.open(fileobj=compressed, mode="r|") as archive:
+            for member in archive:
+                name = member.name
+                if name in seen:
+                    raise BackupRefused(f"duplicate archive member {name!r}")
+                seen.add(name)
+                if member.isdir() and name in roots:
+                    continue
+                if not member.isfile() or name not in allowed:
+                    raise BackupRefused(f"unexpected archive member {name!r}")
+                destination = directory / name.removeprefix("live/")
+                destination.parent.mkdir(mode=0o700, exist_ok=True)
+                source = archive.extractfile(member)
+                assert source is not None
+                with (
+                    source,
+                    os.fdopen(os.open(destination, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as target,
+                ):
+                    shutil.copyfileobj(source, target)
+        while compressed.read(1024 * 1024):
+            pass  # Force the gzip checksum and length validation.
+    if not {f"live/{name}" for name in _REQUIRED_FILES} <= seen:
+        raise BackupRefused("archive is missing the cycle ledger or state")
+
+
+__all__ = ["BACKUP_KEEP", "BackupRefused", "RestoreStage", "stage_restore", "write_backup"]

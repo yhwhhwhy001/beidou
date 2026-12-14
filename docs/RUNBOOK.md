@@ -120,6 +120,20 @@ UNKNOWN沿原host及clientOrderId查询恢复，主备路径设计保留该结�
 ERROR 无治理决定、连续 ERROR 少于三次和事务链检查继续生效。元数据损坏会使检查失败。
 新事故发生后先排查和修复，再由操作者决定是否登记下一轮，不自动移动起点。
 
+新观察轮从实际完成的首根周期登记 `runtime_build` 和 `runtime_profile`，两个摘要在后续完整周期须一致。
+执行验收使用 `beidou live soak --check --require-execution`，同时检查自然模拟成交和钱包对账。
+例行巡检会区分观察时长未满、钱包异常和账本不可读。读取特定运行实例时，`live status`、`live verify`
+和 `report daily` 均支持 `--state-dir`。Paper 日报默认存到对应状态目录内，也可指定 `--out`。
+
+### 紧急退出和恢复核对
+
+Demo 平仓会先启用停机开关，然后取得与交易循环共用的账户锁和状态目录锁。锁被持有时按值守交接流程停下写入者，
+再继续已授权的只减退出。正式状态无法读取时，紧急退出将意图和成交保存在状态目录下的 `emergency-exit`。
+保留这些记录和原状态。恢复交易前用交易所的仓位、普通及条件订单和成交重建一致账本，再按授权归档紧急记录。
+
+治理事务出现 `*.yaml.pending` 时，保留该文件及事务链。重新执行经授权的治理事务时，会先检查正式文件、
+原始摘要和事务提交记录，再恢复中断的事务。对不上时需要人工对账。
+
 安全窗口内的幂等重载会追加“该bar已执行”的SKIPPED元数据。观察轮仅在最近一个保留行是同bar已完成周期、
 事件无治理动作、非dry-run、摘要若有须匹配、原始时间严格递增且仍处于同bar收盘后一个interval内时，
 将该事件单列为restart metadata。此类事件留在原始文件及全历史统计，观察轮note报告其数量。它不延长
@@ -311,22 +325,15 @@ INSUFFICIENT_DATA，只印不告警。（2026-09-30 更正：这里原写「当�
 
 失败也会让 data job 以 1 退出。去重用共享的 `alert-dedup.json` 与小时窗口，所以一夜推一次。
 
-**怎么查看。** 先解到临时目录，不要直接解到 `.beidou/` 上：
+**怎么演练。** 在仓库外准备一个目录。命令在其中创建仅当前用户可读写的暂存副本，校验压缩包、周期指针、状态和各账本，并报告未决订单数量。
 
 ```bash
-tar -tzvf ~/Library/Application\ Support/beidou/backup/live-20261002T172000Z.tar.gz
+beidou live restore-check "$HOME/Library/Application Support/beidou/backup/live-20261002T172000Z.tar.gz" --to /tmp
 ```
 
-```bash
-mkdir -p /tmp/beidou-restore && tar -xzf ~/Library/Application\ Support/beidou/backup/live-20261002T172000Z.tar.gz -C /tmp/beidou-restore
-```
-
-**怎么恢复（操作者动作）。** 恢复会替换循环正在写的记录，等同一次重启：按 CLAUDE.md「重启实盘循环」选窗口、
-先跑两个构造测试、事后记进 RESEARCH_LOG。现有目录改名留着，不要删：
-
-```bash
-launchctl bootout gui/$(id -u)/com.beidou.live && mv .beidou/live .beidou/live.$(date -u +%Y%m%dT%H%M%SZ) && tar -xzf ~/Library/Application\ Support/beidou/backup/live-20261002T172000Z.tar.gz -C .beidou && launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.beidou.live.plist
-```
+**怎么恢复（操作者动作）。** 获批后停写，保留当前状态目录与原始备份。以交易所只读回执对照暂存副本，
+核对账户和持仓、普通与条件挂单、未决意图及备份水位之后的成交与收入。存在未核订单或水位缺口时保持停写，
+记录接管人和差异。核清后按 CLAUDE.md 的重启步骤交接，观察首个自然决策周期与收入水位。
 
 ## 操作者退役一本书（D-048，2026-10-01 起）
 

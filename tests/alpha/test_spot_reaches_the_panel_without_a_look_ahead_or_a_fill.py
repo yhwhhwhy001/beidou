@@ -177,6 +177,13 @@ def test_a_perpetual_with_no_spot_leg_is_an_all_nan_column_not_an_absent_one(tmp
             "1000SHIBUSDT": SpotMapping("1000SHIBUSDT", "SHIBUSDT", 1000.0),
             "FARTCOINUSDT": SpotMapping("FARTCOINUSDT", None),
         },
+        {
+            "interval": "1h",
+            "verified_pairs": {
+                "BTCUSDT": {"spot": "BTCUSDT", "multiplier": 1.0},
+                "1000SHIBUSDT": {"spot": "SHIBUSDT", "multiplier": 1000.0},
+            },
+        },
     )
 
     panel = load_panel(perp_store, list(SYMBOLS), "1h", spot_store=spot_store)
@@ -205,6 +212,13 @@ def test_a_spot_symbol_that_was_never_downloaded_reads_as_missing_rather_than_as
     write_spot_map(
         tmp_path,
         {"BTCUSDT": SpotMapping("BTCUSDT", "BTCUSDT"), "ETHUSDT": SpotMapping("ETHUSDT", "ETHUSDT")},
+        {
+            "interval": "1h",
+            "verified_pairs": {
+                "BTCUSDT": {"spot": "BTCUSDT", "multiplier": 1.0},
+                "ETHUSDT": {"spot": "ETHUSDT", "multiplier": 1.0},
+            },
+        },
     )
 
     panel = load_panel(perp_store, ["BTCUSDT", "ETHUSDT"], "1h", spot_store=spot_store)

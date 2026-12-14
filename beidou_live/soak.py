@@ -213,6 +213,8 @@ def score_observation(
     required_days: float = 7.0,
     transactions_closed: bool | None = None,
     no_decision_phases: Sequence[str] = ("ERROR",),
+    runtime_build: str | None = None,
+    runtime_profile: str | None = None,
 ) -> SoakReading:
     """Score an explicitly authorized recovery round without discarding the original record.
 
@@ -297,6 +299,9 @@ def score_observation(
     completed = [row for row in rows if row.get("phase") not in ("ERROR", "SKIPPED")]
     if any(row.get("registry") != registry or row.get("construction") != construction for row in completed):
         problems.append("观察轮 registry 或构造与登记值不一致")
+    for key, expected in (("runtime_build", runtime_build), ("runtime_profile", runtime_profile)):
+        if expected and any(row.get(key) != expected for row in completed):
+            problems.append(f"观察轮 {key} 与登记值不一致")
     return replace(
         reading,
         days=min((bars[-1] - bars[0]) / 86_400_000, (stamps[-1] - since).total_seconds() / 86_400),

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from math import isfinite
 
 import numpy as np
 
@@ -53,6 +54,7 @@ REASON_ZH = {
     "DAILY_LOSS_PAUSE": "当日亏损触发暂停加仓",
     "GROSS_CAPPED": "总敞口已被上限截断",
     "DAILY_BASELINE_UNVERIFIED": "UTC 日初 USDT 权益未确认，只减不加",
+    "ACTUAL_LIMIT_CORRECTION": "实仓超限，只减仓纠偏",
     "NO_USDT_EQUITY": "可动用 USDT 读不到或不为正，只减不加",
 }
 
@@ -87,13 +89,16 @@ def evaluate_guards(
         decision.allow_increase = False
         decision.reasons.append("KILL_SWITCH")
     day_value = equity if daily_equity is None and not daily_baseline_required else daily_equity
-    if daily_baseline_required and (not day_start_equity or day_value is None):
+    day_valid = day_start_equity is not None and isfinite(day_start_equity) and day_start_equity > 0
+    equity_valid = day_value is not None and isfinite(day_value) and day_value > 0
+    if daily_baseline_required and not (day_valid and equity_valid):
         decision.allow_increase = False
         decision.reasons.append("DAILY_BASELINE_UNVERIFIED")
     if (
-        day_start_equity
+        day_valid
+        and day_start_equity is not None
+        and equity_valid
         and day_value is not None
-        and day_value > 0
         and day_value / day_start_equity - 1.0 < params.daily_loss_pause
     ):
         decision.allow_increase = False

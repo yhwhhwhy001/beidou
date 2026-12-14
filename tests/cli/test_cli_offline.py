@@ -723,7 +723,11 @@ def _store_spot_from_fixtures(august_dir: Path, root: Path) -> None:
         for column in ("open", "high", "low", "close"):
             frame[column] = frame[column] * (1.0 - 0.001 * (index + 1))
         store.append(symbol, "1h", frame)
-    write_spot_map(root, {symbol: SpotMapping(symbol, symbol, 1.0) for symbol in SYMBOLS})
+    write_spot_map(
+        root,
+        {symbol: SpotMapping(symbol, symbol, 1.0) for symbol in SYMBOLS},
+        {"interval": "1h", "verified_pairs": {symbol: {"spot": symbol, "multiplier": 1.0} for symbol in SYMBOLS}},
+    )
 
 
 def _basis_candidate() -> Candidate:
