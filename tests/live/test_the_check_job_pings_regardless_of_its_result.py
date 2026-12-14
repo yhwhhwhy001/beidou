@@ -103,6 +103,7 @@ def _run(
     stubs = {
         repo / ".venv" / "bin" / "beidou": beidou_script or f'#!/bin/sh\necho "stub beidou $*"\nexit {beidou_exit}\n',
         repo / ".venv" / "bin" / "python": f'#!/bin/sh\nexec "{sys.executable}" "$@"\n',
+        fake_bin / "sleep": '#!/bin/sh\necho "waiting $1 seconds before retry" >&2\n',
     }
     real_curl = shutil.which("curl")
     assert real_curl, "curl is what the job pings with"
@@ -112,7 +113,9 @@ def _run(
         path.write_text(text, encoding="utf-8")
         path.chmod(0o755)
     proxies = {"http_proxy", "https_proxy", "all_proxy", "no_proxy"}
-    env = {key: value for key, value in os.environ.items() if key.lower() not in proxies}
+    env = {
+        key: value for key, value in os.environ.items() if key.lower() not in proxies and not key.startswith("BEIDOU_")
+    }
     env.update(HOME=str(home), PATH=f"{fake_bin}{os.pathsep}{env.get('PATH', '')}", NO_PROXY="127.0.0.1")
     if url:
         env["BEIDOU_DEADMAN_CHECK_URL"] = url
@@ -186,3 +189,45 @@ echo '{"max_contribution_diff": 0.0}'
     assert "ok   verify (max_contribution_diff 0.0)" in result.stdout
     assert "network attempt fixture" in result.stderr
     assert "max_contribution_diff ?" not in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("first_error", "still_unavailable", "expected_attempts", "expected_exit"),
+    [
+        ("复算行情读取失败（ConnectError）", False, 2, 0),
+        ("复算行情读取失败（ConnectError）", True, 2, 1),
+        ("模型已无法复现上一周期的 contributions", False, 1, 1),
+        ("复算行情读取失败（HTTP 429）", False, 1, 1),
+    ],
+    ids=[
+        "recovers-after-transport-failure",
+        "persistent-transport-failure-pages",
+        "model-mismatch-pages-immediately",
+        "rate-limit-uses-http-client-policy",
+    ],
+)
+def test_verify_retries_only_transient_market_data_failures(
+    tmp_path: Path, first_error: str, still_unavailable: bool, expected_attempts: int, expected_exit: int
+) -> None:
+    result, _ = _run(
+        tmp_path,
+        beidou_exit=0,
+        url=None,
+        beidou_script=f"""#!/bin/sh
+if [ "$1 $2" != 'live verify' ]; then
+  exit 0
+fi
+echo 'verify attempt' >&2
+if [ ! -e verify-attempted ] || [ '{int(still_unavailable)}' = 1 ]; then
+  touch verify-attempted
+  echo 'Error: {first_error}' >&2
+  exit 1
+fi
+echo '{{"max_contribution_diff": 0.0}}'
+""",
+    )
+    assert result.returncode == expected_exit, result.stdout + result.stderr
+    assert result.stderr.count("verify attempt") == expected_attempts
+    assert ("waiting 45 seconds before retry" in result.stderr) == (expected_attempts == 2)
+    assert ("FAIL verify:" in result.stdout) == bool(expected_exit)
+    assert ("重试后通过" in result.stdout) == (expected_exit == 0)
