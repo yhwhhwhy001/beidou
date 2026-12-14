@@ -70,6 +70,7 @@ class PaperVenue:
         self.legacy_income_gap = False
         self._state_path = state_path
         self._now_ms = now_ms or (lambda: time.time_ns() // 1_000_000)
+        self._income_read_through_ms = -1
         self._next_id = 1
         if state_path is not None and state_path.exists():
             self._load(state_path)
@@ -212,7 +213,6 @@ class PaperVenue:
         elif Decimal(str(price)) * request.quantity < rule.min_notional:
             raise VenueError("Order's notional must be no smaller than minNotional", code=-4164)
         qty = qty.quantize(rule.step_size, rounding=ROUND_DOWN)
-        self._fill(request.symbol, float(qty) * request.side.sign, price)
         ack = OrderAck(
             request.symbol,
             request.client_order_id,
@@ -223,9 +223,19 @@ class PaperVenue:
             price,
             request.reduce_only,
         )
-        self._next_id += 1
+        previous_balance, previous_qty, previous_entry = self.balance, self.qty.copy(), self.entry.copy()
+        previous_income_count = len(self.income_log)
+        self._fill(request.symbol, float(qty) * request.side.sign, price)
         self.orders[request.client_order_id] = ack
-        self.save()
+        self._next_id += 1
+        try:
+            self.save()
+        except Exception:
+            self._next_id -= 1
+            del self.orders[request.client_order_id]
+            del self.income_log[previous_income_count:]
+            self.balance, self.qty, self.entry = previous_balance, previous_qty, previous_entry
+            raise
         return ack
 
     def _fill(self, symbol: str, signed_qty: float, price: float) -> None:
@@ -234,7 +244,9 @@ class PaperVenue:
         new = float(Decimal(str(current)) + Decimal(str(signed_qty)))
         fee = abs(signed_qty) * price * self.fee_rate
         self.balance -= fee
-        fill_fields = {"symbol": symbol, "time": self._now_ms(), "asset": "USDT"}
+        # A fill following a same-millisecond income read belongs to the next (start, end] window.
+        stamp = max(self._now_ms(), self._income_read_through_ms + 1)
+        fill_fields = {"symbol": symbol, "time": stamp, "asset": "USDT"}
         self.income_log.append(
             fill_fields | {"incomeType": "COMMISSION", "income": -fee, "tranId": f"{self._next_id}:fee"}
         )
@@ -266,4 +278,6 @@ class PaperVenue:
         return []
 
     async def income(self, start_ms: int, end_ms: int) -> list[dict[str, Any]]:
+        if end_ms <= self._now_ms():
+            self._income_read_through_ms = max(self._income_read_through_ms, end_ms)
         return [dict(row) for row in self.income_log if start_ms < row["time"] <= end_ms]

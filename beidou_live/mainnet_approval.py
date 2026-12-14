@@ -43,6 +43,10 @@ def approval_fingerprint(
     return hashlib.sha256(json.dumps(facts, sort_keys=True, default=str).encode()).hexdigest()
 
 
+class ApprovalAlreadyConsumed(GuardError):
+    """A consumed approval requires a fresh handoff and must not be retried by the supervisor."""
+
+
 @dataclass(frozen=True)
 class MainnetApproval:
     path: Path
@@ -96,6 +100,6 @@ class MainnetApproval:
             finally:
                 os.close(directory)
         except FileExistsError as exc:
-            raise GuardError("this mainnet approval was already consumed") from exc
+            raise ApprovalAlreadyConsumed("this mainnet approval was already consumed") from exc
         except OSError as exc:
             raise GuardError("mainnet approval could not be durably consumed") from exc

@@ -180,7 +180,8 @@ async def test_the_section_says_not_enough_exactly_when_the_startup_gate_refuses
         assert f"covers {held} of the {asked} bars" in str(refused.value), "门的两个数就是这一节的两个数"
         assert "lsr_timing" in str(refused.value)
     else:
-        await engine.startup()  # 门放行：这一节说够，门也说够
+        with pytest.raises(RuntimeError, match="live model input path has no metrics feed"):
+            await engine.startup()
 
 
 # --- 二、停掉的 book ----------------------------------------------------------------------------------------

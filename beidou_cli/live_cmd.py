@@ -23,7 +23,7 @@ import tarfile
 import tempfile
 import time
 from collections.abc import Iterable, Mapping
-from contextlib import nullcontext
+from contextlib import ExitStack
 from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -46,8 +46,9 @@ from beidou_data.binance_public import DEFAULT_BASE_URL, PublicClient
 from beidou_data.store import MetricsStore, interval_ms
 from beidou_exchange.guard import MAINNET_HOSTS, GuardError, MainnetRelease, mainnet_refusal
 from beidou_governance.policy import policy_digest
+from beidou_governance.promote import pending_registry_change
 from beidou_live.alerts import HOURLY_CALLER_WINDOW_SECONDS, WebhookAlerts, redacted
-from beidou_live.backup import BACKUP_KEEP, BackupRefused, write_backup
+from beidou_live.backup import BACKUP_KEEP, BackupRefused, stage_restore, write_backup
 from beidou_live.benchmark import beta_reading
 from beidou_live.composition import build_model, load_registry, portfolio_params
 from beidou_live.config import (
@@ -68,10 +69,11 @@ from beidou_live.config import (
     resolve_universe,
     universe_sink,
 )
-from beidou_live.construction import runtime_source_digest, runtime_source_files
+from beidou_live.construction import runtime_profile_digest, runtime_source_digest, runtime_source_files
 from beidou_live.deadman import LOOP_URL_ENV, MAINNET_URL_ENV, loop_url, mainnet_watch_problems
 from beidou_live.demo_recovery import DemoReconciliationRequired
 from beidou_live.engine import (
+    AccountGate,
     BreakerTripped,
     LiveEngine,
     StopRequested,
@@ -87,7 +89,7 @@ from beidou_live.guards import GuardParams
 from beidou_live.health import STUCK_IN_ERROR_STREAK, cycle_health, schedule_health
 from beidou_live.inputs import required_history
 from beidou_live.lock import APP_SUPPORT, LockBusy, SingleInstanceLock, account_lock_path
-from beidou_live.mainnet_approval import MainnetApproval, approval_fingerprint
+from beidou_live.mainnet_approval import ApprovalAlreadyConsumed, MainnetApproval, approval_fingerprint
 from beidou_live.mainnet_execution import PLANNED_GROSS_ENV, MainnetExecutionBlocked, MainnetLimits
 from beidou_live.paper import PaperVenue, paper_wallet_check
 from beidou_live.ports import Venue
@@ -122,6 +124,16 @@ def _paper_state_dir(payload: Mapping[str, Any], state_dir: str) -> Path:
     if state_dir:
         return Path(state_dir)
     return Path((payload.get("paths", {}) or {}).get("state_dir", ".beidou/live")).with_name("paper")
+
+
+def _account_writer_lock(payload: dict[str, Any], gate: AccountGate | None) -> SingleInstanceLock:
+    venue = payload.get("venue", {}) or {}
+    identity = gate.host if gate is not None else env_secret(str(venue.get("api_key_env", "BEIDOU_DEMO_API_KEY")))
+    return SingleInstanceLock(account_lock_path(identity))
+
+
+def _state_writer_lock(store: StateStore) -> SingleInstanceLock:
+    return SingleInstanceLock(store.directory.resolve() / ".writer.lock")
 
 
 def clock_skew_seconds(rest_url: str, *, trust_env: bool = True) -> float | None:
@@ -333,6 +345,7 @@ def refuse_second_instance(busy: LockBusy) -> tuple[int, str]:
     ),
 )
 @click.option("--verbose", is_flag=True)
+@click.option("--stop-on-consumed-approval", is_flag=True, hidden=True)
 def live_run(
     registry_override: str,
     state_dir: str,
@@ -350,6 +363,7 @@ def live_run(
     data_root: str,
     verbose: bool,
     approval_preview: bool = False,
+    stop_on_consumed_approval: bool = False,
 ) -> None:
     """Run the bar-driven live loop against the configured venue (demo unless the guard releases mainnet)."""
     _logging(verbose)
@@ -412,6 +426,7 @@ def live_run(
                     else "run `beidou research validate` or pass --allow-unvalidated"
                 )
             )
+    account_dir = Path((payload.get("paths") or {}).get("state_dir", ".beidou/live")).resolve()
     if state_dir:
         payload.setdefault("paths", {})["state_dir"] = state_dir
     universe = resolve_universe(
@@ -419,6 +434,11 @@ def live_run(
     )
     config = live_config(payload, universe, registry, dry_run=dry_run)
     paper_dir = state_dir or (".beidou/paper-mainnet" if gate is not None else "")
+    if paper:
+        proposed = _paper_state_dir(payload, paper_dir).resolve()
+        account_dirs = {account_dir, Path(".beidou/live").resolve(), Path(".beidou/live-mainnet").resolve()}
+        if any(proposed == path or proposed.is_relative_to(path) for path in account_dirs):
+            raise click.ClickException("Paper needs an isolated state directory")
     store = StateStore(_paper_state_dir(payload, paper_dir)) if paper else build_store(payload, dry_run=dry_run)
     if gate is not None and (not dry_run or budgeted):
         try:
@@ -428,11 +448,12 @@ def live_run(
             config = replace(config, mainnet_limits=limits, mainnet_attended=attended_pilot)
         except (RuntimeError, ValueError) as exc:
             raise click.ClickException(str(exc)) from exc
-        if paper:
-            if store.directory.resolve() == config.kill_switch_path.parent:
-                raise click.ClickException("mainnet paper needs an isolated state directory")
-            config = replace(config, kill_switch_path=(store.directory / "KILL_SWITCH").resolve(), kill_switch_paths=())
-    alert_config = {} if gate is not None and paper else (payload.get("alerts", {}) or {})
+        if paper and store.directory.resolve() == config.kill_switch_path.parent:
+            raise click.ClickException("mainnet paper needs an isolated state directory")
+    if paper:
+        # Paper health pages through the check job. Simulation reads its own stop flag.
+        config = replace(config, kill_switch_path=(store.directory / "KILL_SWITCH").resolve(), kill_switch_paths=())
+    alert_config = {} if paper else (payload.get("alerts", {}) or {})
     alerts = WebhookAlerts(
         str(alert_config.get("webhook_url", "")),
         secondary_url="" if attended_pilot else str(alert_config.get("webhook_url_2", "")),
@@ -544,6 +565,7 @@ def live_run(
                 record_metrics=writes_data,
                 journal_demo_orders=(trades or (paper and not dry_run)) and gate is None,
                 runtime_build=runtime_source_digest(),
+                runtime_profile=runtime_profile_digest(payload, Path.cwd()),
                 deadman_url=deadman_url,
             )
             leverage = config.leverage_mode if config.leverage_mode != "fixed" else str(config.leverage)
@@ -560,15 +582,11 @@ def live_run(
                 await close()
             await market.aclose()
 
-    # Mainnet uses one local writer per host/account, including across key rotation. Demo keeps its key lock.
-    lock_holder: SingleInstanceLock | None = None
-    if not dry_run and not paper:
-        venue_cfg = payload.get("venue", {}) or {}
-        lock_identity = (
-            gate.host if gate is not None else env_secret(str(venue_cfg.get("api_key_env", "BEIDOU_DEMO_API_KEY")))
-        )
+    with ExitStack() as writer_locks:
         try:
-            lock_holder = SingleInstanceLock(account_lock_path(lock_identity)).__enter__()
+            if not dry_run and not paper:
+                writer_locks.enter_context(_account_writer_lock(payload, gate))
+            writer_locks.enter_context(_state_writer_lock(store))
         except LockBusy as busy:
             if attended_pilot:
                 raise click.ClickException("another mainnet writer is running; no pilot cycle was executed") from None
@@ -577,24 +595,28 @@ def live_run(
             asyncio.run(alerts.send(f"北斗：{message}", key="second-instance"))
             raise SystemExit(code) from None
 
-    try:
-        if approval is not None:
-            approval.consume(APP_SUPPORT / "mainnet-approvals")
-        done = asyncio.run(main())
-    except GuardError as exc:
-        raise click.ClickException(str(exc)) from exc
-    except BreakerTripped as tripped:
-        if attended_pilot:
-            raise click.ClickException(f"pilot stopped before completing its cycle: {tripped}") from None
-        # DL-L2: the breaker already said this out loud on a channel that accepted it, so exit 0 and
-        # let launchd leave the process down (KeepAlive.SuccessfulExit=false).  A non-zero exit here
-        # would be relaunched into the same wall every ThrottleInterval seconds, which is L1-03.
-        click.echo(f"breaker tripped: {tripped}")
-        click.echo("exiting 0 so launchd does not relaunch; run `beidou live run` to resume")
-        return
-    finally:
-        if lock_holder is not None:
-            lock_holder.__exit__(None, None, None)
+        try:
+            emergency = store.directory / "emergency-exit"
+            if trades and gate is None and emergency.exists():
+                raise click.ClickException(f"reconcile the emergency exit evidence in {emergency} before resuming")
+            if trades and pending_registry_change(Path(payload["registry"])).exists():
+                raise click.ClickException("an interrupted registry change needs reconciliation before trading")
+            if approval is not None:
+                approval.consume(APP_SUPPORT / "mainnet-approvals")
+            done = asyncio.run(main())
+        except ApprovalAlreadyConsumed as exc:
+            if stop_on_consumed_approval and gate is not None and not attended_pilot:
+                click.echo("mainnet stopped: approval already consumed, operator handoff required", err=True)
+                return
+            raise click.ClickException(str(exc)) from exc
+        except GuardError as exc:
+            raise click.ClickException(str(exc)) from exc
+        except BreakerTripped as tripped:
+            if attended_pilot:
+                raise click.ClickException(f"pilot stopped before completing its cycle: {tripped}") from None
+            click.echo(f"breaker tripped: {tripped}")
+            click.echo("exiting 0 so launchd does not relaunch; run `beidou live run` to resume")
+            return
     click.echo(f"completed {done} cycle(s) without error")
     if cycles is not None and done < cycles:
         raise click.ClickException(f"{cycles - done} of {cycles} cycle(s) failed; see {store.heartbeat_path}")
@@ -605,7 +627,8 @@ def live_run(
 @click.option("--days", default=7.0, show_default=True, help="Minimum observation span for §5 L3.")
 @click.option("--root", default=".", help="Checkout to read the transaction log from.")
 @click.option("--check", is_flag=True, help="Exit non-zero when L3 as ruled fails.")
-def live_soak(state_dir: str, days: float, root: str, check: bool) -> None:
+@click.option("--require-execution", is_flag=True, help="Require a frozen build and a natural, reconciled Paper fill.")
+def live_soak(state_dir: str, days: float, root: str, check: bool, require_execution: bool = False) -> None:
     """L3's criterion, computed - and computed three ways, because §5 states it two that disagree.
 
     "7 天无 ERROR 相" counts ERROR cycles; "ERROR 相不产生任何治理决定" is a claim about their
@@ -629,7 +652,10 @@ def live_soak(state_dir: str, days: float, root: str, check: bool) -> None:
     path = Path(state_dir) / "cycles.jsonl"
     if not path.exists():
         raise click.ClickException(f"no soak record at {path}")
-    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    try:
+        rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    except (OSError, ValueError) as exc:
+        raise click.ClickException("PAPER_HEALTH_FAIL 无法读取周期账本") from exc
     log = read_log(Path(root).resolve() / "governance" / "transactions.jsonl")
     # R10: the phase list is the policy's, not this call site's.  `score`'s default happens to match it
     # today, which is exactly how a threshold stops having one home - KILL-AR-20 put it in `Policy` and
@@ -641,6 +667,8 @@ def live_soak(state_dir: str, days: float, root: str, check: bool) -> None:
         no_decision_phases=Policy().no_decision_phases,
     )
     observation = Path(state_dir) / "observation.json"
+    metadata: dict[str, Any] = {}
+    since: datetime | None = None
     if observation.exists():
         click.echo("全历史（保留原始失败记录）")
         click.echo(render(reading))
@@ -669,9 +697,11 @@ def live_soak(state_dir: str, days: float, root: str, check: bool) -> None:
                 required_days=days,
                 transactions_closed=round_closed,
                 no_decision_phases=Policy().no_decision_phases,
+                runtime_build=metadata.get("runtime_build"),
+                runtime_profile=metadata.get("runtime_profile"),
             )
         except (OSError, ValueError, KeyError, TypeError) as exc:
-            raise click.ClickException(f"invalid {observation}: {exc}") from exc
+            raise click.ClickException(f"PAPER_HEALTH_FAIL invalid {observation}: {exc}") from exc
         click.echo(f"修复后观察轮 {since.isoformat()}")
     click.echo(render(reading))
     wallet_problem = None
@@ -685,6 +715,27 @@ def live_soak(state_dir: str, days: float, root: str, check: bool) -> None:
         except (OSError, ValueError, KeyError, TypeError, StateUnreadable):
             wallet_problem = "Paper 钱包或归因账本读回不完整"
         click.echo(f"PAPER_ACCOUNT_FAIL {wallet_problem}" if wallet_problem else "Paper 钱包及收入归因对账通过")
+    if reading.observation_problems:
+        click.echo("PAPER_HEALTH_FAIL " + "，".join(reading.observation_problems))
+    if require_execution:
+        filled = any(
+            since is not None
+            and datetime.fromisoformat(str(row["at"])) >= since
+            and row.get("rebalance_status") == "completed"
+            and "DAILY_BASELINE_UNVERIFIED" not in (row.get("guard_reasons") or [])
+            and any(
+                order.get("status") in {"FILLED", "PARTIAL"} and float(order.get("executed_qty") or 0) > 0
+                for order in row.get("orders", [])
+            )
+            for row in rows
+        )
+        if (
+            not filled
+            or not paper_state.is_file()
+            or wallet_problem
+            or not (metadata.get("runtime_build") and metadata.get("runtime_profile"))
+        ):
+            raise click.ClickException("Paper 执行验收待完成：需要构建与配置登记、自然成交和钱包核销")
     if check and (not reading.passes or wallet_problem is not None):
         raise SystemExit(1)
 
@@ -787,6 +838,7 @@ async def _demo_account_check(payload: dict[str, Any], state: LiveState, guards:
     help="M-001: fail the check when fewer than this share of recent cycles completed",
 )
 @click.option("--min-success-window", default=24, show_default=True, help="hours of cycles the rate covers")
+@click.option("--state-dir", default="", help="Read a particular run's state directory")
 def live_status(
     profile: str,
     paper: bool,
@@ -796,10 +848,11 @@ def live_status(
     min_success_rate: float,
     min_success_window: int,
     exchange_readback: bool = False,
+    state_dir: str = "",
 ) -> None:
     """Show heartbeat and state written by the running loop."""
     payload = load_profile(profile)
-    store = _store_for(payload, paper)
+    store = _store_for(payload, paper, state_dir)
     heartbeat = store.read_heartbeat()
     state = store.load()
     click.echo(json.dumps({"heartbeat": heartbeat, "state": state.to_dict()}, indent=2, sort_keys=True, default=str))
@@ -825,7 +878,7 @@ def live_status(
     click.echo("\n".join([plain[0], *(f"  {line}" for line in plain[1:])]))
     exchange_problems: list[str] = []
     if exchange_readback:
-        if paper or payload.get("profile") != "demo" or account_gate(payload) is not None:
+        if paper or state_dir or payload.get("profile") != "demo" or account_gate(payload) is not None:
             raise click.ClickException("--exchange-readback requires the Demo trading profile")
         _, registry = build_model_from_profile(payload)
         config = live_config(payload, state.universe, registry, dry_run=False)
@@ -908,6 +961,10 @@ def live_status(
     if heartbeat is None:
         problems.append("没有心跳")
     else:
+        if heartbeat.get("runtime_profile") and heartbeat["runtime_profile"] != runtime_profile_digest(
+            payload, Path.cwd()
+        ):
+            problems.append("运行参数及输入文件与磁盘不一致")
         try:
             age = (datetime.now(UTC) - datetime.fromisoformat(str(heartbeat.get("at")))).total_seconds()
         except ValueError:
@@ -916,6 +973,8 @@ def live_status(
             problems.append(f"心跳已过期 {age:.0f}s（> {threshold:.0f}s）")
         if heartbeat.get("phase") == "ERROR" and (int(heartbeat.get("consecutive_errors", 0)) >= STUCK_IN_ERROR_STREAK):
             problems.append(f"循环处于报错状态：{heartbeat.get('error')}")
+        if heartbeat.get("rebalance_status") in {"risk_limit", "rejected"}:
+            problems.append(f"最新周期交易未完成：{heartbeat.get('actual_exposure_limit') or '全部委托被拒'}")
     # M-001: what share of the loop's own cycles completed, from the append-only log rather than the heartbeat
     health = cycle_health(
         store.read_jsonl(store.cycles_path),
@@ -976,9 +1035,13 @@ def live_status(
         raise click.ClickException("; ".join(problems))
 
 
-def _store_for(payload: dict[str, Any], paper: bool) -> StateStore:
+def _store_for(payload: dict[str, Any], paper: bool, state_dir: str = "") -> StateStore:
+    if state_dir:
+        return StateStore(state_dir)
     if paper:
-        return StateStore(Path((payload.get("paths", {}) or {}).get("state_dir", ".beidou/live")).with_name("paper"))
+        configured = Path((payload.get("paths", {}) or {}).get("state_dir", ".beidou/live"))
+        l3 = configured.with_name("paper-l3")
+        return StateStore(l3 if (l3 / "heartbeat.json").is_file() else configured.with_name("paper"))
     return build_store(payload, dry_run=False)  # status/report read what the LIVE loop wrote
 
 
@@ -988,7 +1051,8 @@ def _store_for(payload: dict[str, Any], paper: bool) -> StateStore:
 @click.option("--tolerance", default=1e-9, show_default=True, help="max |difference| per contribution")
 @click.option("--check", is_flag=True, help="exit non-zero when the last cycle's contributions do not reproduce")
 @click.option("--data-root", default=".beidou/data", show_default=True)
-def live_verify(profile: str, paper: bool, tolerance: float, check: bool, data_root: str) -> None:
+@click.option("--state-dir", default="", help="Read a particular run's state directory")
+def live_verify(profile: str, paper: bool, tolerance: float, check: bool, data_root: str, state_dir: str = "") -> None:
     """M-011: recompute the last cycle's model output from public data + state.json and diff it (KILL-027 monitor).
 
     Reads only.  Contributions must reproduce to the tolerance; a target difference is informational
@@ -997,7 +1061,7 @@ def live_verify(profile: str, paper: bool, tolerance: float, check: bool, data_r
     _logging(False)
     payload = load_profile(profile)
     model, registry = build_model_from_profile(payload)
-    store = _store_for(payload, paper)
+    store = _store_for(payload, paper, state_dir)
     state = store.load()
     bar_ms = state.last_bar_ms
     if bar_ms is None:
@@ -1093,19 +1157,18 @@ def live_flatten(profile: str, yes: bool, reconcile_only: bool, mainnet: bool, d
 
     async def main() -> None:
         try:
-            # The same host lock as live run. A stopped writer must release the journal before handoff.
-            lock = SingleInstanceLock(account_lock_path(gate.host)) if gate is not None else nullcontext()
-            with lock:
-                store = build_store(payload, dry_run=False)
+            store = build_store(payload, dry_run=False)
+            with _account_writer_lock(payload, gate), _state_writer_lock(store):
                 try:
-                    state = store.load()
+                    state = store.load(for_trading=gate is None)
                 except StateUnreadable as exc:
                     if gate is not None:
                         raise click.ClickException(
                             "mainnet state is unreadable; verify pending orders with the operator"
                         ) from exc
-                    click.echo(f"state.json 读不动，用空状态继续平仓（平仓只需要交易所仓位）：{exc}", err=True)
-                    state = LiveState()
+                    store = StateStore(store.directory / "emergency-exit")
+                    click.echo(f"正式状态不可用，减仓证据单独写到 {store.directory}：{exc}", err=True)
+                    state = store.load()
                 execution_config = config
                 if (
                     reconcile_only
@@ -1141,8 +1204,9 @@ def live_flatten(profile: str, yes: bool, reconcile_only: bool, mainnet: bool, d
     try:
         asyncio.run(main())
     except LockBusy as exc:
-        raise click.ClickException("another mainnet writer is running; stop it before handing off the account") from exc
-    except (MainnetExecutionBlocked, DemoReconciliationRequired, GuardError, ValueError) as exc:
+        writer = "mainnet writer" if gate is not None else "Demo writer"
+        raise click.ClickException(f"another {writer} is running; complete the stopped-loop handoff") from exc
+    except (MainnetExecutionBlocked, DemoReconciliationRequired, GuardError, StateUnreadable, ValueError) as exc:
         raise click.ClickException(str(exc)) from exc
 
 
@@ -1283,6 +1347,18 @@ def live_backup(profile: str, keep: int, destination: str | None) -> None:
     click.echo(f"ok   backup: {written} ({written.stat().st_size / 1e6:.1f} MB)")
 
 
+@live.command("restore-check")
+@click.argument("archive", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.option("--to", "parent", required=True, type=click.Path(exists=True, file_okay=False, path_type=Path))
+def live_restore_check(archive: Path, parent: Path) -> None:
+    """Validate ARCHIVE and stage a private copy for exchange reconciliation."""
+    try:
+        stage = stage_restore(archive, parent)
+    except (BackupRefused, OSError) as exc:
+        raise click.ClickException(f"restore check failed: {exc}") from exc
+    click.echo(json.dumps(asdict(stage) | {"exchange_reconciliation_required": True}, default=str))
+
+
 def _interval(profile: dict[str, Any]) -> str:
     return str((profile.get("market_data", {}) or {}).get("interval", "1h"))
 
@@ -1313,14 +1389,17 @@ def _evidence_reports(registry: Registry) -> dict[str, Any]:
 )
 @click.option("--check", is_flag=True, help="exit non-zero when the report is in ALERT (for the hourly monitor)")
 @click.option("--data-root", default=".beidou/data", show_default=True)
-def report_daily(profile: str, paper: bool, day: str | None, out: str | None, check: bool, data_root: str) -> None:
+@click.option("--state-dir", default="", help="Read a particular run's state directory")
+def report_daily(
+    profile: str, paper: bool, day: str | None, out: str | None, check: bool, data_root: str, state_dir: str = ""
+) -> None:
     """Render the daily attribution report (with drift vs validation expectations) from the live state files."""
     from beidou_live.report_common import newest_day
     from beidou_live.report_risk import RISK_BUDGET_ALERT_PREFIX
     from beidou_live.reports import daily_alerts, daily_markdown, daily_payload, expectations_from_evidence
 
     payload = load_profile(profile)
-    store = _store_for(payload, paper)
+    store = _store_for(payload, paper, state_dir)
     # Not the host clock's today: the hourly check's 00:10Z run is the one that closes yesterday (`newest_day`).
     latest_day = newest_day(store)
     chosen = day or latest_day or datetime.now(UTC).strftime("%Y-%m-%d")
@@ -1345,7 +1424,9 @@ def report_daily(profile: str, paper: bool, day: str | None, out: str | None, ch
         ledger=_uncommitted_verdicts(),
     )
     markdown = daily_markdown(data)
-    directory = Path(out or Path((payload.get("paths", {}) or {}).get("reports_dir", "reports")) / "daily")
+    reports = Path((payload.get("paths", {}) or {}).get("reports_dir", "reports"))
+    local_report = paper or bool(state_dir)
+    directory = Path(out) if out else (store.directory / "reports" if local_report else reports) / "daily"
     directory.mkdir(parents=True, exist_ok=True)
     (directory / f"{chosen}.md").write_text(markdown, encoding="utf-8")
     (directory / f"{chosen}.json").write_text(
@@ -1357,9 +1438,13 @@ def report_daily(profile: str, paper: bool, day: str | None, out: str | None, ch
     for notice in notices:
         click.echo(f"提示 {chosen}：{notice}")
     risk = next((finding for finding in alerts if finding.startswith(RISK_BUDGET_ALERT_PREFIX)), None)
-    remaining, enabled = asyncio.run(
-        _page_daily_findings(
-            payload, chosen, alerts, data["risk_budget"], risk=risk, persist_risk=not paper and chosen == latest_day
+    remaining, enabled = (
+        (alerts, False)
+        if local_report
+        else asyncio.run(
+            _page_daily_findings(
+                payload, chosen, alerts, data["risk_budget"], risk=risk, persist_risk=chosen == latest_day
+            )
         )
     )
     if alerts:

@@ -71,6 +71,7 @@ from beidou_live.report_data import (
     data_coverage,
     data_family_parity,
     metrics_parity_status,
+    pit_membership_readback,
 )
 from beidou_live.report_decay import (  # noqa: F401  (re-exported at its historical address; see the module docstring)
     M_G06_WINDOW_MONTHS,
@@ -278,7 +279,12 @@ def daily_payload(
         "collateral_drift": (
             {} if usdt_only else collateral_drift(_cycles(store), store.read_jsonl(store.attribution_path))
         ),
-        "drift": drift_check(store, expectations or {}),
+        "drift": drift_check(
+            store,
+            expectations or {},
+            usdt_only=usdt_only,
+            end_ms=int((datetime.fromisoformat(day).replace(tzinfo=UTC) + timedelta(days=1)).timestamp() * 1000) - 1,
+        ),
         "evidence_window": window,
         # O3, beside the window rather than inside it: `evidence_window` says how long the current
         # construction has run, and this says whether the attribution series under it is unbroken.
@@ -328,6 +334,7 @@ def daily_payload(
         # "thinner" and "nothing happened" look identical in a rendered report.
         "state_file": {"readable": not _state_problem(store), "reason": _state_problem(store)},
         "data_coverage": data_coverage(store, root=data_root),
+        "pit_membership_readback": pit_membership_readback(store.read_jsonl(store.cycles_path), data_root, day),
         # G6: bars the loop fed its model that did not look like prices, split into first-seen-today and not.
         "bar_sanity": sanity_status(store.read_jsonl(store.cycles_path), day, day_of=_day_of),
         # WP-P4: the nightly data job's last verdict on the tests that read `.beidou/`.  It pages; this prints.
@@ -838,6 +845,7 @@ def daily_markdown(payload: dict[str, Any]) -> str:
             ("归档专属测试（夜间 data job，只报告）", payload.get("archive_tests") or {"none": 0}),
             # WP-A1, after them: how far live is from being able to trade each family the miner can read.
             ("数据族 parity（M-PR06，只报告）", _data_family_lines(payload.get("data_family_parity") or {})),
+            ("研究及运行的币池成员对照", payload.get("pit_membership_readback") or {}),
             (
                 "Margin and rejections (M-007)",
                 {

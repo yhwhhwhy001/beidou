@@ -7,9 +7,9 @@ the bar open time so a crash/restart inside a bar cannot double-submit.
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import ROUND_UP, Decimal
 from typing import Any
 
 from beidou_exchange.rules import meets_min_notional, quantize_qty
@@ -105,6 +105,7 @@ def plan_rebalance(
     params: RebalanceParams,
     liquidity: Mapping[str, float] | None = None,
     deescalating: bool = False,
+    mandatory_reductions: Collection[str] = (),
 ) -> tuple[list[PlannedOrder], list[dict[str, Any]]]:
     """``liquidity``: average hourly quote volume per symbol, used with ``params.max_participation`` (T-S03).
 
@@ -156,6 +157,11 @@ def plan_rebalance(
         if snapped_flat:
             target_weight, target_notional = 0.0, 0.0
         delta = target_notional - current_notional
+        mandatory = (
+            symbol in mandatory_reductions
+            and current_notional * target_notional >= 0
+            and (abs(target_notional) < abs(current_notional))
+        )
         same_direction_resize = (
             current_qty != 0.0 and target_notional != 0.0 and (target_notional > 0) == (current_qty > 0)
         )
@@ -187,7 +193,9 @@ def plan_rebalance(
         # same-direction resize - is untouched, which is what keeps this from being "turn the band off".
         # Flat and wanting flat has to stay inside the band, or every `leaving` name plans a zero-sized
         # order every cycle and `QUANTITY_ROUNDS_TO_ZERO` floods the log the band was written to unclog.
-        if params.exempt_crossings and not same_direction_resize and (current_qty != 0.0 or target_notional != 0.0):
+        if mandatory or (
+            params.exempt_crossings and not same_direction_resize and (current_qty != 0.0 or target_notional != 0.0)
+        ):
             threshold = 0.0
         if abs(delta) < threshold:
             # The most common outcome of a cycle used to be the only one that left no trace: a bare
@@ -242,6 +250,9 @@ def plan_rebalance(
         else:
             quantity = quantize_qty(abs(delta) / price, rule)
             if reduce_only:
+                if mandatory and rule.step_size > 0:
+                    units = Decimal(str(abs(delta) / price)) / rule.step_size
+                    quantity = units.to_integral_value(rounding=ROUND_UP) * rule.step_size
                 quantity = min(quantity, quantize_qty(abs(current_qty), rule))
         if rule.max_market_qty is not None and quantity > rule.max_market_qty:
             quantity = quantize_qty(rule.max_market_qty, rule)
@@ -252,6 +263,7 @@ def plan_rebalance(
             params.max_order_notional is not None
             and float(quantity) * price > params.max_order_notional
             and not closing
+            and not mandatory
         ):
             quantity = quantize_qty(params.max_order_notional / price, rule)
             if quantity <= 0:
@@ -266,7 +278,7 @@ def plan_rebalance(
         # pass: the exit channel contracts with liquidity).  Widening it is a live behaviour change and
         # moves every backtest number, so it is a knob, off by default, and the backtest half carries
         # the same one under the same name.
-        exempt_from_cap = reduce_only if params.exempt_reductions else closing
+        exempt_from_cap = mandatory or (reduce_only if params.exempt_reductions else closing)
         if (
             params.max_participation > 0
             and liquidity is not None

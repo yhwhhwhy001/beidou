@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import numpy as np
@@ -23,16 +23,22 @@ def _frame_digest(frame: pd.DataFrame, digest: Any, name: str) -> None:
         digest.update(values.tobytes())
 
 
-def pit_coverage(panel: Panel, membership: pd.DataFrame) -> dict[str, Any]:
+def pit_coverage(
+    panel: Panel, membership: pd.DataFrame, *, expected_symbols: Sequence[str] | None = None
+) -> dict[str, Any]:
     """Name each unexplained member gap and fingerprint the complete, bounded model inputs."""
     grid = pd.date_range(panel.index.min(), panel.index.max(), freq=bar_freq(panel.interval))
-    members = membership.reindex(columns=panel.close.columns).reindex(grid, method="ffill").fillna(False).astype(bool)
+    aligned = membership.reindex(grid, method="ffill").fillna(False).astype(bool)
+    columns = panel.close.columns
+    if expected_symbols is not None:
+        columns = columns.union(aligned.columns[aligned.any()].intersection(list(expected_symbols)), sort=False)
+    members = aligned.reindex(columns=columns, fill_value=False)
     expected = 0
     gaps: list[dict[str, Any]] = []
     for symbol in members.columns:
         active = members.index[members[symbol]]
         expected += len(active)
-        observed = panel.close[symbol].dropna().index
+        observed = panel.close[symbol].dropna().index if symbol in panel.close else grid[:0]
         missing = active.difference(observed)
         if not len(missing):
             continue

@@ -22,8 +22,11 @@ question about deployment, not about the registry.
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
+import os
+import tempfile
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
@@ -69,13 +72,62 @@ def _append(log_path: Path, transaction: Transaction) -> None:
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with log_path.open("a", encoding="utf-8") as handle:
         handle.write(transaction.to_json() + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())
 
 
 def _write(path: Path, text: str) -> None:
     """Atomic replace: a torn registry read by a starting loop is the one failure with no undo."""
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(text, encoding="utf-8")
-    temporary.replace(path)
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as handle:
+        temporary = Path(handle.name)
+        try:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+            handle.close()
+            temporary.replace(path)
+            directory = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def pending_registry_change(registry_path: Path) -> Path:
+    real = registry_path.resolve()
+    return real.with_suffix(real.suffix + ".pending")
+
+
+def _recover(registry_path: Path, log_path: Path, pending: Path) -> None:
+    if not pending.exists():
+        return
+    saved = json.loads(pending.read_text(encoding="utf-8"))
+    ledger = log_path.read_text(encoding="utf-8")
+    if ledger and not ledger.endswith("\n"):
+        raise RuntimeError(f"transaction ledger tail is incomplete; retain {pending} for reconciliation")
+    ended = saved["row"] in ledger.splitlines()
+    expected = saved["after"] if ended else saved["before"]
+    actual = digest_of(registry_path.read_text(encoding="utf-8"))
+    if actual != expected:
+        if ended or actual != saved["after"] or digest_of(saved["original"]) != expected:
+            raise RuntimeError(f"registry and transaction evidence disagree; retain {pending} for reconciliation")
+        _write(registry_path, saved["original"])
+    pending.unlink()
+
+
+def _check_candidate(registry_path: Path, proposed: str, gate: Gate) -> tuple[str, ...]:
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", suffix=registry_path.suffix, dir=registry_path.parent, delete=False
+    ) as handle:
+        scratch = Path(handle.name)
+        try:
+            handle.write(proposed)
+            handle.close()
+            return tuple(str(problem) for problem in gate(scratch))
+        finally:
+            scratch.unlink(missing_ok=True)
 
 
 def apply(
@@ -87,39 +139,42 @@ def apply(
     candidate: str,
     actor: str = "machine",
 ) -> Transaction:
-    """Write ``proposed``, ask the gate, and put the old bytes back if it refuses.
-
-    Idempotent by content: proposing what the file already says is a NOOP, not a second APPLY.  That
-    matters more than it looks - DRILL-G5 restarts the loop mid-window, and a scheduler that retries
-    its own transaction must not leave two APPLY rows describing one change.
-
-    The rollback restores the ORIGINAL BYTES, not a re-serialisation of them.  A YAML round-trip loses
-    comments, and this file's comments carry the D-029 acknowledgement and the stress-coverage record -
-    losing them would be a silent second change made by the undo of the first.
-    """
-    current = registry_path.read_text(encoding="utf-8")
-    before = digest_of(current)
-    now = datetime.now(UTC).isoformat()
-    if proposed == current:
-        transaction = Transaction(now, NOOP, actor, candidate, str(registry_path), before, before)
-        _append(log_path, transaction)
-        return transaction
-
-    _write(registry_path, proposed)
-    problems = tuple(str(problem) for problem in gate(registry_path))
-    if problems:
-        _write(registry_path, current)
-        restored = digest_of(registry_path.read_text(encoding="utf-8"))
-        transaction = Transaction(
-            now, ROLLBACK, actor, candidate, str(registry_path), before, restored, False, problems
+    """Validate a private copy, then publish with enough evidence to recover an interrupted write."""
+    real = registry_path.resolve()
+    pending = pending_registry_change(real)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with log_path.open("a", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        _recover(real, log_path, pending)
+        current = real.read_text(encoding="utf-8")
+        before = digest_of(current)
+        now = datetime.now(UTC).isoformat()
+        if proposed == current:
+            transaction = Transaction(now, NOOP, actor, candidate, str(registry_path), before, before)
+            _append(log_path, transaction)
+            return transaction
+        problems = _check_candidate(real, proposed, gate)
+        if real.read_text(encoding="utf-8") != current:
+            raise RuntimeError("registry changed during validation")
+        if problems:
+            transaction = Transaction(
+                now, ROLLBACK, actor, candidate, str(registry_path), before, before, False, problems
+            )
+            _append(log_path, transaction)
+            return transaction
+        after = digest_of(proposed)
+        transaction = Transaction(now, APPLY, actor, candidate, str(registry_path), before, after, True)
+        _write(
+            pending, json.dumps({"before": before, "after": after, "original": current, "row": transaction.to_json()})
         )
-        _append(log_path, transaction)
+        try:
+            _write(real, proposed)
+            _append(log_path, transaction)
+        except Exception:
+            _recover(real, log_path, pending)
+            raise
+        pending.unlink()
         return transaction
-
-    after = digest_of(proposed)
-    transaction = Transaction(now, APPLY, actor, candidate, str(registry_path), before, after, True)
-    _append(log_path, transaction)
-    return transaction
 
 
 def plan(registry_path: Path, proposed: str, *, gate: Gate, candidate: str, actor: str = "machine") -> Transaction:
@@ -134,12 +189,7 @@ def plan(registry_path: Path, proposed: str, *, gate: Gate, candidate: str, acto
     now = datetime.now(UTC).isoformat()
     if proposed == current:
         return Transaction(now, NOOP, actor, candidate, str(registry_path), before, before)
-    scratch = registry_path.with_suffix(registry_path.suffix + ".plan")
-    try:
-        scratch.write_text(proposed, encoding="utf-8")
-        problems = tuple(str(problem) for problem in gate(scratch))
-    finally:
-        scratch.unlink(missing_ok=True)
+    problems = _check_candidate(registry_path, proposed, gate)
     return Transaction(
         now,
         PLAN,

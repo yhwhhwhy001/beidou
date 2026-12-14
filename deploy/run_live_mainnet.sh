@@ -33,4 +33,4 @@ if [ ! -f governance/MAINNET_ENABLED ]; then
 fi
 # No D-041 bridge: mainnet starts only on evidence that clears its own gate.  `--mainnet` is the guard's second
 # condition; `--armed` is what makes a real-order run explicit (DL-L1), as in run_live.sh.
-exec "$REPO/.venv/bin/beidou" live run --profile config/live.mainnet.yaml --immediate --armed --mainnet "$@"
+exec "$REPO/.venv/bin/beidou" live run --profile config/live.mainnet.yaml --immediate --armed --mainnet --stop-on-consumed-approval "$@"

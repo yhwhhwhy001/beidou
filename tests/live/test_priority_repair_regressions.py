@@ -53,7 +53,7 @@ async def test_metrics_poll_has_its_own_timeout(world: dict[str, Any], monkeypat
     monkeypatch.setattr("beidou_live.engine.METRICS_POLL_SECONDS", 0.001)
     cancelled = False
 
-    async def fetch(*_args: Any) -> dict[str, Any]:
+    async def fetch(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
         nonlocal cancelled
         try:
             await asyncio.sleep(1)
@@ -188,6 +188,23 @@ def test_pit_coverage_reports_interior_gaps_and_unverified_tails() -> None:
         Panel("1h", complete_prices, complete_prices, complete_prices, complete_prices, complete_prices), membership
     )
     assert repaired["complete"] and repaired["inputs_sha256"] != report["inputs_sha256"]
+
+
+def test_pit_coverage_includes_eligible_symbols_with_no_downloads() -> None:
+    import pandas as pd
+
+    from beidou_alpha.panel import Panel
+    from beidou_alpha.pit_integrity import pit_coverage
+
+    index = pd.date_range("2026-10-28T00:00Z", periods=3, freq="h")
+    prices = pd.DataFrame({"BTCUSDT": [1.0, 2.0, 3.0]}, index=index)
+    membership = pd.DataFrame({"BTCUSDT": True, "ABSENTUSDT": [False, True, True]}, index=index)
+    panel = Panel("1h", prices, prices, prices, prices, prices)
+    report = pit_coverage(panel, membership, expected_symbols=list(membership.columns))
+
+    assert report["member_bars_expected"] == 5
+    assert not report["complete"]
+    assert [(row["symbol"], row["kind"], row["bars"]) for row in report["gaps"]] == [("ABSENTUSDT", "no_history", 2)]
 
 
 def test_followup_main_stops_do_not_count_as_probe_stops() -> None:

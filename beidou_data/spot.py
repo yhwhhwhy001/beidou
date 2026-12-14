@@ -173,12 +173,17 @@ def write_spot_map(
     return path
 
 
-def read_spot_map(root: str | Path) -> dict[str, SpotMapping]:
+def read_spot_map(
+    root: str | Path, *, verified_only: bool = False, interval: str | None = None
+) -> dict[str, SpotMapping]:
     """The stored mapping, or ``{}`` when nothing was ever ingested."""
     path = Path(root) / SPOT_MAP_FILE
     if not path.exists():
         return {}
     payload = json.loads(path.read_text(encoding="utf-8"))
+    verified = payload.get("verified_pairs") or {}
+    if verified_only and (payload.get("interval") != interval or not isinstance(verified, dict)):
+        return {}
     return {
         str(perp): SpotMapping(
             perp=str(perp),
@@ -186,6 +191,7 @@ def read_spot_map(root: str | Path) -> dict[str, SpotMapping]:
             multiplier=float(entry.get("multiplier", 1.0)),
         )
         for perp, entry in (payload.get("symbols") or {}).items()
+        if not verified_only or (perp in verified and verified[perp] == entry)
     }
 
 

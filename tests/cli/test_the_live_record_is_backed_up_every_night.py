@@ -7,9 +7,11 @@ fails.  `deploy/run_data.sh` runs it first each night, between bars.
 
 from __future__ import annotations
 
+import json
 import subprocess
 import tarfile
 from datetime import UTC, datetime, timedelta
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
@@ -50,6 +52,55 @@ def test_a_night_writes_a_copy_that_restores_byte_for_byte(tmp_path: Path) -> No
     assert _restored(written) == FILES
     assert written.stat().st_mode & 0o777 == 0o600 and written.parent.stat().st_mode & 0o777 == 0o700
     assert [p.name for p in written.parent.iterdir()] == [written.name], "no partial file is left behind"
+
+
+def test_restore_stages_a_private_copy_and_keeps_pending_orders(tmp_path: Path) -> None:
+    from beidou_live.backup import stage_restore
+
+    live = _record(tmp_path)
+    (live / "cycles.jsonl").write_text('{"bar_open_ms":1,"contributions":{}}\n')
+    (live / "state.json").write_text(
+        '{"last_income_ms":4,"last_bar_ms":1,"cycles":1,"demo_order_intents":{"order-1":{"client_order_id":"order-1"}}}'
+    )
+    archive = write_backup(live, tmp_path / "backup")
+    restored = stage_restore(archive, tmp_path)
+    assert restored.directory != live
+    assert restored.directory.stat().st_mode & 0o777 == 0o700
+    assert restored.pending_demo_orders == 1
+    for original in live.iterdir():
+        staged = restored.directory / original.name
+        assert staged.read_bytes() == original.read_bytes()
+        assert staged.stat().st_mode & 0o777 == 0o600
+    result = CliRunner().invoke(main, ["live", "restore-check", str(archive), "--to", str(tmp_path)])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)["exchange_reconciliation_required"] is True
+
+
+@pytest.mark.parametrize(
+    ("name", "body", "reason"),
+    [
+        ("live/../state.json", b"{}", "unexpected archive member"),
+        ("live/state.json", b"{}", "duplicate archive member"),
+        ("live/trades.jsonl", b"truncated", "invalid JSONL"),
+    ],
+)
+def test_restore_discards_an_invalid_staging_copy(tmp_path: Path, name: str, body: bytes, reason: str) -> None:
+    from beidou_live.backup import stage_restore
+
+    archive = tmp_path / "bad.tar.gz"
+    files = [
+        ("live/state.json", b'{"last_income_ms":4,"last_bar_ms":1,"cycles":1}'),
+        ("live/cycles.jsonl", b'{"bar_open_ms":1,"contributions":{}}\n'),
+        (name, body),
+    ]
+    with tarfile.open(archive, "w:gz") as stream:
+        for filename, contents in files:
+            member = tarfile.TarInfo(filename)
+            member.size = len(contents)
+            stream.addfile(member, BytesIO(contents))
+    with pytest.raises(BackupRefused, match=reason):
+        stage_restore(archive, tmp_path)
+    assert list(tmp_path.iterdir()) == [archive]
 
 
 def test_only_the_newest_copies_are_kept(tmp_path: Path) -> None:

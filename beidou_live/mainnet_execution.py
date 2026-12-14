@@ -256,6 +256,7 @@ class MainnetOrderIntent:
     bar_open_ms: int | None
     decision_close: float | None
     approved_order_usdt: str | None = None
+    close_shares: dict[str, float] | None = None
 
     def matches_terminal_ack(self, ack: OrderAck) -> bool:
         return not (

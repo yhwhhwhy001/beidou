@@ -222,7 +222,12 @@ class MetricsStore:
         """Merge new rows (dedupe on open_time, keep last, sorted).  Returns total rows stored."""
         path = self.path(symbol)
         incoming = frame if not frame.empty else pd.DataFrame(columns=["open_time", "symbol"])
-        merged = pd.concat([pd.read_parquet(path), incoming], ignore_index=True) if path.exists() else incoming
+        if path.exists() and self._kind == "metrics_snapshot":
+            existing = pd.read_parquet(path).set_index("open_time")
+            recent = incoming.drop_duplicates("open_time", keep="last").set_index("open_time")
+            merged = recent.combine_first(existing).reset_index()
+        else:
+            merged = pd.concat([pd.read_parquet(path), incoming], ignore_index=True) if path.exists() else incoming
         merged = merged.drop_duplicates("open_time", keep="last").sort_values("open_time").reset_index(drop=True)
         write_parquet_atomically(merged, path)
         return len(merged)

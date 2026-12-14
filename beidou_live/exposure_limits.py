@@ -3,21 +3,29 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 
 from beidou_live.guards import GuardParams
 from beidou_live.rebalancer import PlannedOrder
 from beidou_live.reconciler import Snapshot
 
 
-def exposure_refusal(snapshot: Snapshot, params: GuardParams, order: PlannedOrder | None = None) -> str | None:
+def _exposure_equity(snapshot: Snapshot, params: GuardParams) -> tuple[float, str | None]:
     equity = snapshot.equity
     if params.max_gross_denominator == "usdt_equity":
         usdt = snapshot.account.usdt_equity
         if usdt is None or not math.isfinite(usdt) or usdt <= 0:
-            return "NO_USDT_EQUITY"
+            return equity, "NO_USDT_EQUITY"
         equity = min(usdt, equity)
     if not math.isfinite(equity) or equity <= 0:
-        return "ACTUAL_EXPOSURE_UNREADABLE"
+        return equity, "ACTUAL_EXPOSURE_UNREADABLE"
+    return equity, None
+
+
+def exposure_refusal(snapshot: Snapshot, params: GuardParams, order: PlannedOrder | None = None) -> str | None:
+    equity, problem = _exposure_equity(snapshot, params)
+    if problem:
+        return problem
 
     sizes = {}
     for symbol, position in (snapshot.positions | snapshot.foreign_positions).items():
@@ -47,3 +55,30 @@ def exposure_refusal(snapshot: Snapshot, params: GuardParams, order: PlannedOrde
     if params.max_weight > 0 and projected > params.max_weight * equity:
         return "ACTUAL_SYMBOL_LIMIT"
     return None
+
+
+def correction_targets(
+    snapshot: Snapshot, params: GuardParams, targets: Mapping[str, float], sizing_equity: float
+) -> dict[str, float]:
+    """On a confirmed breach, cap the existing book and allow only reductions this bar."""
+    if sizing_equity <= 0 or not snapshot.positions_agree():
+        return {}
+    if exposure_refusal(snapshot, params) not in {"ACTUAL_GROSS_LIMIT", "ACTUAL_SYMBOL_LIMIT"}:
+        return {}
+    equity, _ = _exposure_equity(snapshot, params)
+    notionals = {symbol: pos.qty * snapshot.prices[symbol] for symbol, pos in snapshot.positions.items()}
+    maximum = params.max_weight * equity if params.max_weight > 0 else math.inf
+    sizes = {symbol: min(abs(held), maximum) for symbol, held in notionals.items()}
+    standing = math.fsum(sizes.values())
+    foreign = math.fsum(abs(pos.qty * snapshot.prices[symbol]) for symbol, pos in snapshot.foreign_positions.items())
+    scale = (
+        min(1.0, max(0.0, params.max_gross * equity - foreign) / standing) if standing and params.max_gross > 0 else 1.0
+    )
+    corrected = {}
+    for symbol, held in notionals.items():
+        desired = targets.get(symbol, 0.0) * sizing_equity
+        if held * desired <= 0:
+            corrected[symbol] = 0.0
+        else:
+            corrected[symbol] = math.copysign(min(abs(desired), sizes[symbol] * scale), held) / sizing_equity
+    return corrected

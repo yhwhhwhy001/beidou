@@ -41,6 +41,7 @@ class LiveState:
     day: str | None = None
     day_start_equity: float | None = None
     day_start_observed_ms: int | None = None
+    day_start_observed_from_ms: int | None = None
     last_income_ms: int | None = None
     # FUNDING_FEE rows are read from a second window that trails `last_income_ms` by
     # `engine.FUNDING_SETTLE_LAG_MS`, because the venue publishes them after the settlement they are
@@ -126,7 +127,7 @@ class StateStore:
         # path -> (size, mtime_ns, parsed rows).  See `read_jsonl`.
         self._jsonl_cache: dict[Path, tuple[int, int, list[dict[str, Any]]]] = {}
 
-    def load(self) -> LiveState:
+    def load(self, *, for_trading: bool = False) -> LiveState:
         """A missing file is a first start; a file that will not parse is a refusal (see `StateUnreadable`).
 
         The two used to share one answer - a fresh `LiveState()` - and that is the whole defect: the
@@ -134,6 +135,8 @@ class StateStore:
         watermark is corrupt" was a file on disk that nobody looked at again.
         """
         if not self.state_path.exists():
+            if for_trading and any(p.exists() for p in (self.cycles_path, self.trades_path, self.attribution_path)):
+                raise StateUnreadable(self._unreadable_message("trading history exists but state is missing"))
             return LiveState()
         try:
             payload = json.loads(self.state_path.read_text(encoding="utf-8"))
@@ -142,9 +145,49 @@ class StateStore:
         if not isinstance(payload, dict):
             raise StateUnreadable(self._unreadable_message(f"top level is {type(payload).__name__}, not an object"))
         try:
-            return LiveState.from_dict(payload)
+            state = LiveState.from_dict(payload)
+            if for_trading:
+                self._check_trading_state(payload, state)
+            return state
         except TypeError as exc:  # a known key holding a shape the dataclass cannot take
             raise StateUnreadable(self._unreadable_message(exc)) from exc
+
+    def _check_trading_state(self, payload: dict[str, Any], state: LiveState) -> None:
+        from math import isfinite
+
+        for name in (
+            "cycles",
+            "restarts",
+            "last_bar_ms",
+            "last_income_ms",
+            "last_funding_ms",
+            "day_start_observed_ms",
+            "day_start_observed_from_ms",
+        ):
+            value = payload.get(name, 0 if name in ("cycles", "restarts") else None)
+            if (value is not None or name in ("cycles", "restarts")) and (type(value) is not int or value < 0):
+                raise TypeError(f"invalid {name}")
+        for name in ("last_equity", "equity_hwm", "day_start_equity"):
+            value = payload.get(name)
+            if value is not None and (type(value) not in (int, float) or not isfinite(value)):
+                raise TypeError(f"invalid {name}")
+        for name in ("demo_order_intents", "mainnet_order_intent", "last_contributions", "exit_states", "risk_ladder"):
+            if not isinstance(payload.get(name, {}), dict):
+                raise TypeError(f"invalid {name}")
+        for name in ("universe", "leaving"):
+            value = payload.get(name, [])
+            if not isinstance(value, list) or not all(isinstance(symbol, str) for symbol in value):
+                raise TypeError(f"invalid {name}")
+        history = any(p.exists() for p in (self.cycles_path, self.trades_path, self.attribution_path))
+        if history and state.last_income_ms is None:
+            raise TypeError("trading history exists but the income watermark is missing")
+        if state.cycles and state.last_bar_ms is None:
+            raise TypeError("completed cycle count exists but the last bar is missing")
+        for row in reversed(self.read_jsonl(self.cycles_path)):
+            if "contributions" in row and row.get("bar_open_ms") is not None:
+                if state.last_bar_ms is None or int(row["bar_open_ms"]) > state.last_bar_ms:
+                    raise TypeError("recorded decisions are newer than the saved state")
+                break
 
     def _unreadable_message(self, detail: object) -> str:
         """One message, and it has to contain the way out - an operator reads this at 03:00."""
@@ -153,8 +196,8 @@ class StateStore:
             "Refusing to start on an empty state: it would silently lose the income watermark "
             "(last_income_ms), the drawdown high-water mark, the exit anchors and D-005's hold seed, "
             "and M-010's out-of-sample window would restart from now with nothing saying a chunk is "
-            f"missing.  To rebuild deliberately: `mv {self.state_path} {self.state_path}.bad` and start "
-            "again, then check attribution.jsonl's since_ms/until_ms for the gap that leaves."
+            f"missing. Preserve the original for investigation (for example `mv {self.state_path} {self.state_path}.bad`). "
+            "Restore verified state and reconcile with the exchange before resuming."
         )
 
     def save(self, state: LiveState) -> None:

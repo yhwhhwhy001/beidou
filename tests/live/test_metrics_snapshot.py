@@ -273,9 +273,10 @@ async def test_startup_refuses_a_metrics_strategy_with_no_live_recording(tmp_pat
         await engine.startup()
 
 
-async def test_startup_allows_it_once_the_recording_is_deep_enough(tmp_path: Path) -> None:
+async def test_startup_refuses_metrics_without_a_live_model_input_feed(tmp_path: Path) -> None:
     from tests.live.helpers_liquidation import engine_needing_metrics
 
     engine = engine_needing_metrics(tmp_path, coverage_buckets=12 * 720)
 
-    await engine.startup()  # must not raise
+    with pytest.raises(RuntimeError, match="live model input path has no metrics feed"):
+        await engine.startup()

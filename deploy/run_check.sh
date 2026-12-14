@@ -226,17 +226,20 @@ fi
 # hourly for a week and teach them that this alert means nothing.  So it prints and `$failed` is left
 # alone.  The command's own `--check` does gate - on the no-decision reading, not the literal one - and
 # is there for whatever finally consumes this (a promotion gate, a weekly report), not for the hourly.
+paper_failure=""
 if [ -f "$REPO/.beidou/paper-l3/cycles.jsonl" ]; then
   if output="$("$REPO/.venv/bin/beidou" live soak --check 2>&1)"; then
     echo "[$(stamp)] ok   soak"
   else
     echo "[$(stamp)] soak not yet passing:"; echo "$output" | sed "s/^/           /"
-    paper_failure="$(printf '%s\n' "$output" | awk '/^PAPER_ACCOUNT_FAIL / { print }')"
-    if [ -n "$paper_failure" ]; then
-      failed=1
-      notify "paper-wallet" "$(printf '%s\n' "$paper_failure" | tr '\n' ' ')"
-    fi
+    paper_failure="$(printf '%s\n' "$output" | awk '/PAPER_(ACCOUNT|HEALTH)_FAIL / { print }')"
   fi
+elif [ -f "$HOME/Library/LaunchAgents/com.beidou.paper-l3.plist" ]; then
+  paper_failure="Paper L3 已配置但缺少周期账本"
+fi
+if [ -n "$paper_failure" ]; then
+  failed=1
+  notify "paper-wallet" "$(printf '%s\n' "$paper_failure" | tr '\n' ' ')"
 fi
 # 宿主外 dead-man（WP-R1，D-P4 重开，2026-09-28）。宿主一停，上面每一行连同 notify 都跟着停，所以要由宿主外的
 # 服务在 ping 断掉时推送。它证明的是「巡检还活着」，不是「检查都过了」：检查结果照旧走 notify 与退出码，

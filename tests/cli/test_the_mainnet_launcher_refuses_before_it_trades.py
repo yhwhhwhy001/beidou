@@ -71,7 +71,7 @@ def test_with_everything_in_place_it_runs_the_mainnet_profile_armed(repo: Path) 
     result = _run(repo, **dict.fromkeys(NEEDED, "set"))
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == (
-        "ARGS live run --profile config/live.mainnet.yaml --immediate --armed --mainnet --cycles 1"
+        "ARGS live run --profile config/live.mainnet.yaml --immediate --armed --mainnet --stop-on-consumed-approval --cycles 1"
     )
 
 
