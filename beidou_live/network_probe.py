@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import queue
 import socket
 import ssl
@@ -129,3 +130,11 @@ def probe_network(rest_url: str, timeout_seconds: float = 10.0) -> dict[str, Any
         wall_elapsed_ms=(time.time() - wall) * 1000,
     )
     return result
+
+
+def verification_probe(rest_url: str) -> str:
+    """A separate, bounded probe of the public feed preserves the original CLI retry signal."""
+    try:
+        return "复算网络独立探测 " + json.dumps(probe_network(rest_url, timeout_seconds=5.0), sort_keys=True)
+    except Exception as error:
+        return f"复算网络独立探测不可用（{type(error).__name__}）"

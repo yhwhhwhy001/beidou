@@ -86,3 +86,18 @@ def test_cli_network_check_uses_public_probe_only(monkeypatch):
     result = CliRunner().invoke(main, ["live", "network", "--check"])
     assert result.exit_code == 1
     assert '"configured_http_trust_env": false' in result.output
+
+
+def test_verification_probe_keeps_public_host_and_omits_exception_details(monkeypatch):
+    from beidou_live.network_probe import verification_probe
+
+    seen = []
+
+    def probe(url, timeout_seconds):
+        seen.append((url, timeout_seconds))
+        raise OSError("private details")
+
+    monkeypatch.setattr("beidou_live.network_probe.probe_network", probe)
+    result = verification_probe("https://fapi.binance.com")
+    assert seen == [("https://fapi.binance.com", 5.0)]
+    assert "OSError" in result and "private details" not in result

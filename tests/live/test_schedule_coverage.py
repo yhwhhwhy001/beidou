@@ -49,3 +49,15 @@ def test_same_bar_recovery_and_idempotent_receipts_are_distinguished_from_double
     assert result["duplicates"] == 2 and result["conflicting_orders"] == 0
     rows.append({"bar_open_ms": BAR, "orders": [{**order, "order_id": "2"}]})
     assert schedule_health(rows, now=NOW, interval_ms=HOUR)["conflicting_orders"] == 1
+
+
+def test_backoff_misses_are_distinguished_from_other_skips_and_age_out() -> None:
+    from beidou_live.scheduler import BACKOFF_REASON
+
+    rows = [
+        {"bar_open_ms": BAR - 2 * HOUR, "reason": BACKOFF_REASON},
+        {"bar_open_ms": BAR - HOUR, "reason": BACKOFF_REASON},
+        {"bar_open_ms": BAR, "reason": CYCLE_OVERRUN_REASON},
+    ]
+    result = schedule_health(rows, now=NOW, interval_ms=HOUR, window_hours=2)
+    assert result["missed"] == 2 and result["backoff_bars"] == [BAR - HOUR]

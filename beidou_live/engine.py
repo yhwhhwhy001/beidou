@@ -920,11 +920,19 @@ class LiveEngine:
         except Exception as exc:
             self.consecutive_errors += 1
             self.store.save(self.state)
+            partial: dict[str, Any] = self._cycle_record or {}
+            detail = f"{type(exc).__name__}: {exc}"
+            if not str(exc).strip():
+                # Timeouts often have no message. Use only the sanitized transport trace.
+                for attempt in reversed(partial.get("network") or []):
+                    if attempt.get("failure_kind") in {"dns", "dns_tcp", "tls", "response_read", "pool_wait"}:
+                        detail += f"最近网络异常 {attempt['failure_kind']} {attempt.get('host')}{attempt.get('path')}"
+                        break
             self.store.heartbeat(
                 {
                     "phase": "ERROR",
                     "bar_open_ms": bar_open_ms,
-                    "error": f"{type(exc).__name__}: {exc}",
+                    "error": detail,
                     "consecutive_errors": self.consecutive_errors,
                     # This heartbeat OVERWRITES the one that carried the digests, so it has to carry them
                     # itself or DL-Q0 / R9 lose their answer for the length of the outage.  Measured
@@ -949,14 +957,13 @@ class LiveEngine:
             # `_quarantine`, `_summarize` and `_finish_cycle`, so a raise in any of those three left
             # fills on the venue and a row saying none were placed.  `no_decisions()` is the empty
             # shape; the partial record overlays whatever this cycle got as far as doing.
-            partial: dict[str, Any] = self._cycle_record or {}
             decided = soak.no_decisions() | {k: v for k, v in partial.items() if k in soak.DECISION_KEYS}
             self.store.append_cycle(
                 {
                     "bar_open_ms": bar_open_ms,
                     "bar": datetime.fromtimestamp(bar_open_ms / 1000, tz=UTC).isoformat(),
                     "phase": "ERROR",
-                    "error": f"{type(exc).__name__}: {exc}",
+                    "error": detail,
                     "consecutive_errors": self.consecutive_errors,
                     "window_seconds": self.rebalance_window,
                     "targets": dict(self.state.last_targets),
@@ -984,14 +991,14 @@ class LiveEngine:
             # Deduplicated on the failure's type: a venue that is down for six hours says so once an
             # hour, not six times, and the operator's channel stays readable (DL-L3 / KILL-R7).
             await self.alerts.send(
-                f"北斗周期失败（连续第 {self.consecutive_errors} 次）：{type(exc).__name__}: {exc}",
+                f"北斗周期失败（连续第 {self.consecutive_errors} 次）：{detail}",
                 key=f"cycle-failed:{type(exc).__name__}",
             )
             if self.consecutive_errors >= self.config.max_consecutive_errors:
                 await breaker_stop(
                     self.alerts,
                     consecutive_errors=self.consecutive_errors,
-                    detail=f"{type(exc).__name__}: {exc}",
+                    detail=detail,
                     original=exc,
                 )
             # M-004: back off exponentially, capped at an hour, before the next attempt.  launchd's
@@ -1446,6 +1453,7 @@ class LiveEngine:
             self.clock,
             poll_attempts=self.config.poll_attempts,
             poll_interval_seconds=self.config.poll_interval_seconds,
+            retry_fill_price=self.demo_orders is not None and self.config.mainnet_limits is None,
             before_submit=check_and_record if before_submit is not None or self.rebalance_window is not None else None,
         )
 

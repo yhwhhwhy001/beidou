@@ -86,7 +86,7 @@ from beidou_live.execution_fidelity import ReplayInputs
 from beidou_live.exposure_limits import exposure_refusal
 from beidou_live.factor_loadings import archive_funding, archive_history, factor_reading
 from beidou_live.guards import GuardParams
-from beidou_live.health import STUCK_IN_ERROR_STREAK, cycle_health, schedule_health
+from beidou_live.health import STUCK_IN_ERROR_STREAK, cycle_health, schedule_health, schedule_summary
 from beidou_live.inputs import required_history
 from beidou_live.lock import APP_SUPPORT, LockBusy, SingleInstanceLock, account_lock_path
 from beidou_live.mainnet_approval import ApprovalAlreadyConsumed, MainnetApproval, approval_fingerprint
@@ -852,6 +852,9 @@ def live_status(
 ) -> None:
     """Show heartbeat and state written by the running loop."""
     payload = load_profile(profile)
+    # Mirror live_run before computing the fingerprint, including the exact path spelling.
+    if state_dir:
+        payload.setdefault("paths", {})["state_dir"] = state_dir
     store = _store_for(payload, paper, state_dir)
     heartbeat = store.read_heartbeat()
     state = store.load()
@@ -1004,12 +1007,7 @@ def live_status(
         window_seconds=float(recent.get("window_seconds") or 0.0),
         started_at=state.started_at,
     )
-    coverage_line = (
-        f"计划周期：应有 {coverage['expected']} 根，记录 {coverage['recorded']} 根，缺失 {coverage['missing']} 根，"
-        f"未运行 {coverage['missed']} 根，重复尝试 {coverage['duplicates']} 次，同标识多订单 {coverage['conflicting_orders']} 个，"
-        f"行情归属异常 {coverage['bar_mismatches']} 根；"
-        f"最后成功 {coverage['last_success_at'] or '暂无'}"
-    )
+    coverage_line = schedule_summary(coverage, interval_seconds(interval))
     click.echo(coverage_line)
     if any(coverage[k] for k in ("missing", "missed", "conflicting_orders", "bar_mismatches")):
         problems.append("计划周期完整性异常；" + coverage_line)
@@ -1108,6 +1106,11 @@ def live_verify(profile: str, paper: bool, tolerance: float, check: bool, data_r
     try:
         result = asyncio.run(main())
     except (httpx.TransportError, TimeoutError) as exc:
+        from beidou_live.network_probe import verification_probe
+
+        click.echo(
+            verification_probe(str((payload.get("market_data") or {}).get("rest_url", DEFAULT_BASE_URL))), err=True
+        )
         raise click.ClickException(f"复算行情读取失败（{type(exc).__name__}）") from exc
     except httpx.HTTPStatusError as exc:
         raise click.ClickException(f"复算行情读取失败（HTTP {exc.response.status_code}）") from exc

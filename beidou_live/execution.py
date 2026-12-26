@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import math
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -39,6 +41,7 @@ async def execute_order(
     poll_attempts: int = 5,
     poll_interval_seconds: float = 1.0,
     before_submit: Callable[[], None] | None = None,
+    retry_fill_price: bool = False,
 ) -> ExecutionReport:
     existing = await venue.query_order(order.symbol, order.client_order_id)
     if existing is not None:
@@ -87,23 +90,45 @@ async def execute_order(
                     detail = "; ".join(recovery_errors) or "final query did not confirm a terminal order"
                     return ExecutionReport(order, "UNKNOWN", ack, detail)
         assert ack is not None
-        ack, price_error = await _resolve_fill_price(venue, order, ack)
+        ack, price_error = await _resolve_fill_price(
+            venue, order, ack, clock, poll_attempts if retry_fill_price else 1, poll_interval_seconds
+        )
         return ExecutionReport(order, execution_status(ack), ack, price_error)
 
 
-async def _resolve_fill_price(venue: Venue, order: PlannedOrder, ack: OrderAck) -> tuple[OrderAck, str]:
-    """Query a zero fill price while retaining already confirmed execution facts."""
-    if not ack.filled or ack.avg_price > 0:
+async def _resolve_fill_price(
+    venue: Venue, order: PlannedOrder, ack: OrderAck, clock: Clock, attempts: int, interval: float
+) -> tuple[OrderAck, str]:
+    """Demo RESULT can precede query visibility. Never resubmit or replace known execution facts."""
+    if not ack.filled or (math.isfinite(ack.avg_price) and ack.avg_price > 0):
         return ack, ""
-    try:
-        settled = await venue.query_order(order.symbol, order.client_order_id)
-    except VenueError as exc:
-        return ack, f"fill price unresolved: {exc}"
-    if settled is None or settled.avg_price <= 0:
-        return ack, "fill price unresolved after final query"
-    if settled.executed_qty < ack.executed_qty or (ack.is_terminal and settled.status != ack.status):
-        return ack, "fill price query contradicted confirmed execution"
-    return settled, ""
+    # Keep the original immediate read. Bound all extra reads together, including transport retries.
+    deadline = None
+    for attempt in range(max(1, attempts)):
+        try:
+            async with asyncio.timeout_at(deadline):
+                if attempt:
+                    await clock.sleep(interval)
+                settled = await venue.query_order(order.symbol, order.client_order_id)
+        except (VenueError, TimeoutError) as exc:
+            return ack, f"fill price unresolved: {type(exc).__name__}"
+        if settled is not None:
+            if (
+                not ack.order_id
+                or settled.order_id != ack.order_id
+                or settled.client_order_id != ack.client_order_id
+                or settled.symbol != ack.symbol
+                or settled.side != ack.side
+                or settled.reduce_only != ack.reduce_only
+                or settled.executed_qty != ack.executed_qty
+                or settled.status != ack.status
+            ):
+                return ack, "fill price query contradicted confirmed execution"
+            if math.isfinite(settled.avg_price) and settled.avg_price > 0:
+                return settled, ""
+        if deadline is None:
+            deadline = asyncio.get_running_loop().time() + 5.0
+    return ack, "fill price unresolved after final query"
 
 
 async def _poll(

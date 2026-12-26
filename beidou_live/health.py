@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from beidou_live.scheduler import ALREADY_REBALANCED_REASON, NO_WAKE_REASONS, last_closed_bar_open_ms
+from beidou_live.scheduler import ALREADY_REBALANCED_REASON, BACKOFF_REASON, NO_WAKE_REASONS, last_closed_bar_open_ms
 
 #: When a run of ERROR cycles stops being the proxy blinking and becomes an incident.  `live status
 #: --check` fails on `phase == "ERROR" and consecutive_errors >= 3`, which is the alarm that pages the
@@ -186,6 +186,9 @@ def schedule_health(
         "missing": len(missing),
         "missing_bars": missing,
         "missed": missed,
+        "backoff_bars": sorted(
+            bar for bar, group in by_bar.items() if any(r.get("reason") == BACKOFF_REASON for r in group)
+        ),
         "duplicates": duplicates,
         "conflicting_orders": conflicting_orders,
         "bar_mismatches": mismatched,
@@ -193,4 +196,20 @@ def schedule_health(
     }
 
 
-__all__ = ["CycleHealth", "cycle_health", "schedule_health"]
+def schedule_summary(coverage: Mapping[str, Any], interval_s: int) -> str:
+    coverage_line = (
+        f"计划周期：应有 {coverage['expected']} 根，记录 {coverage['recorded']} 根，缺失 {coverage['missing']} 根，"
+        f"未运行 {coverage['missed']} 根，重复尝试 {coverage['duplicates']} 次，同标识多订单 {coverage['conflicting_orders']} 个，"
+        f"行情归属异常 {coverage['bar_mismatches']} 根；"
+        f"最后成功 {coverage['last_success_at'] or '暂无'}"
+    )
+    if coverage["backoff_bars"]:
+        latest_close = (coverage["backoff_bars"][-1] / 1000) + interval_s
+        coverage_line += (
+            f"；其中失败退避跳过 {len(coverage['backoff_bars'])} 根，"
+            f"最近收盘 {datetime.fromtimestamp(latest_close, UTC).isoformat()}"
+        )
+    return coverage_line
+
+
+__all__ = ["CycleHealth", "cycle_health", "schedule_health", "schedule_summary"]

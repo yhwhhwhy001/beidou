@@ -177,3 +177,51 @@ async def test_exit_uses_unique_reduce_only_legs_below_the_venues_market_limit(w
     assert all(item.order.reduce_only for item in result)
     assert len({item.order.client_order_id for item in result}) == 3
     assert not await venue.positions()
+
+
+@pytest.mark.parametrize("result", ["late", "missing", "wrong_order", "wrong_quantity", "wrong_side", "wrong_status"])
+async def test_demo_prices_a_delayed_terminal_fill_without_resubmitting(world, result):
+    engine, venue, store = world["engine"], world["venue"], world["store"]
+    engine.demo_orders = DemoOrders(venue, store, engine.state)
+    await engine.startup()
+    engine.config = replace(engine.config, poll_attempts=3, poll_interval_seconds=1)
+    place, query = venue.place_order, venue.query_order
+    reads = 0
+
+    async def no_price(request):
+        ack = await place(request)
+        return replace(ack, avg_price=0.0)
+
+    async def delayed(symbol, key):
+        nonlocal reads
+        ack = await query(symbol, key)
+        if ack is None:
+            return None
+        reads += 1
+        if reads == 1 or result == "missing":
+            return None
+        if result == "wrong_order":
+            return replace(ack, order_id="other")
+        if result == "wrong_quantity":
+            return replace(ack, executed_qty=ack.executed_qty / 2)
+        if result == "wrong_side":
+            return replace(ack, side=Side.SELL)
+        if result == "wrong_status":
+            return replace(ack, status="NEW")
+        return ack
+
+    venue.place_order, venue.query_order = no_price, delayed
+    order = PlannedOrder("BTCUSDT", Side.BUY, Decimal("0.01"), False, "bd-delay", 0.06, 0.0, 600, 60000)
+    from beidou_live.mainnet_execution import MainnetOrderIntent
+
+    intent = MainnetOrderIntent(
+        order.symbol, order.client_order_id, "BUY", "0.01", "0", "0.001", False, world["bar"], 60000
+    )
+    report = await engine.demo_orders.submit(intent, order, engine._place)
+    assert len(venue.order_log) == 1 and reads == (3 if result == "missing" else 2)
+    assert report.ack.executed_qty == order.quantity
+    if result == "late":
+        assert report.status == "FILLED" and report.ack.avg_price > 0
+    else:
+        assert report.status == "UNKNOWN" and report.ack.avg_price == 0
+        assert order.client_order_id in store.load().demo_order_intents
