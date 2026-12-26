@@ -108,7 +108,7 @@ live_check() {
 }
 failed=0
 loop_checks() {
-  local check output diagnostics attempt recovered
+  local check output diagnostics attempt recovered reason
   diagnostics="$(mktemp)" || { failed=1; echo "[$(stamp)] FAIL check diagnostics creation"; return; }
   for check in status verify; do
     recovered=""
@@ -130,8 +130,11 @@ loop_checks() {
         continue
       fi
       failed=1
-      output="$(printf '%s\n' "$output"; cat "$diagnostics")"
-      notify "${PREFIX:-}${check}" "$(echo "$output" | tail -n 3 | tr '\n' ' ')"
+      reason="$(sed -n '/^Error: /s/^Error: //p' "$diagnostics")"
+      if [ -z "$reason" ]; then
+        reason="$( { printf '%s\n' "$output"; cat "$diagnostics"; } | tail -n 3)"
+      fi
+      notify "${PREFIX:-}${check}" "$(printf '%s\n' "$reason" | tr '\n' ' ')"
       break
     done
   done
@@ -234,19 +237,75 @@ else
   failed=1
   notify "membership" "$(echo "$output" | tail -n 3 | tr '\n' ' ')" 86340 "$SUPPORT/alert-dedup-daily.json"
 fi
-# L3's criterion, which nothing computed until 2026-09-09: the soak ran for a rule that lived in prose.
-# REPORTED, NOT GATED, and the distinction is deliberate.  L3 is a criterion that accumulates over seven
-# days, so it is FALSE for the first six by construction; wiring it into `failed` would page the operator
-# hourly for a week and teach them that this alert means nothing.  So it prints and `$failed` is left
-# alone.  The command's own `--check` does gate - on the no-decision reading, not the literal one - and
-# is there for whatever finally consumes this (a promotion gate, a weekly report), not for the hourly.
+# The scheduled soak reports insufficient observation time and pages on operational failures.
+paper_soak() {
+  # A local read-only checkout can update the Paper scorer without changing the running build.
+  local monitor="$REPO/.beidou/paper-l3-monitor"
+  if [ -d "$monitor" ]; then
+    PYTHONPATH="$monitor" "$REPO/.venv/bin/python" -BP -m beidou_cli live soak --check
+  else
+    "$REPO/.venv/bin/beidou" live soak --check
+  fi
+}
+paper_monitor_failure() {
+  # The scorer can print full history before the active round. Only the last score
+  # describes the round under observation. Wallet and reader failures apply to either.
+  awk -v exit_code="$1" -v cumulative="$2" '
+    function duration(value, fields) {
+      if (value !~ /^[0-9]+([.][0-9]+)?\/[0-9]+([.][0-9]+)?$/) return -1
+      split(value, fields, "/")
+      return (fields[2] + 0 > 0) ? (fields[1] + 0) / (fields[2] + 0) : -1
+    }
+    /^累计有效时长 / { cumulative_duration = duration($2); awaiting_round = 1 }
+    /^soak +[0-9]+ cycles,/ { scored_duration = duration($4); awaiting_round = 0; verdict = streak = integrity_failure = chain = "" }
+    /^L3 判据 +/ { verdict = $3 }
+    /^ERROR 连段 +/ { streak = $3 }
+    /^事务链 +closed$/ { chain = "closed" }
+    /^事务链 +BROKEN$|^  ! ERROR cycle decided something:/ { integrity_failure = $0 }
+    /^Paper 钱包及收入归因对账通过$/ { wallet = 1 }
+    /PAPER_(ACCOUNT|HEALTH)_FAIL / { print; explicit_failure = 1 }
+    /^Traceback|^Error: / { interrupted = 1 }
+    END {
+      progress = cumulative ? cumulative_duration : scored_duration
+      if (!explicit_failure) {
+        if (interrupted || (exit_code != 0 && exit_code != 1))
+          print "Paper L3 巡检中断（退出码 " exit_code "）"
+        else if (integrity_failure != "") print integrity_failure
+        else if (!wallet) print "Paper L3 缺少钱包及收入归因对账结果"
+        else if (awaiting_round || (cumulative && chain != "closed") || progress == "" || progress < 0)
+          print "Paper L3 巡检未输出所需读数"
+        # Historical streaks block qualification indefinitely. Operational faults above still page.
+        else if (streak == "FAIL" && verdict == "FAIL" && exit_code == 1)
+          print "BLOCKED Paper L3 观察期内连续失败已达上限"
+        else if (streak != "PASS")
+          print "Paper L3 巡检未输出所需读数"
+        # Legacy days can round up to the threshold even while the exact duration is short.
+        else if (!((exit_code == 0 && verdict == "PASS") ||
+                   (exit_code == 1 && verdict == "FAIL" && (cumulative ? progress < 1 : progress <= 1))))
+          print "Paper L3 观察判据与退出状态异常（退出码 " exit_code "）"
+      }
+    }
+  ' <<< "$3"
+}
 paper_failure=""
 if [ -f "$REPO/.beidou/paper-l3/cycles.jsonl" ]; then
-  if output="$("$REPO/.venv/bin/beidou" live soak --check 2>&1)"; then
+  output="$(paper_soak 2>&1)"
+  paper_code=$?
+  paper_cumulative=0
+  if [ -f "$REPO/.beidou/paper-l3/observation-cumulative.json" ]; then
+    paper_cumulative=1
+  fi
+  if ! paper_failure="$(paper_monitor_failure "$paper_code" "$paper_cumulative" "$output")"; then
+    paper_failure="Paper L3 巡检结果解析失败"
+  fi
+  if [[ "$paper_failure" == "BLOCKED "* ]]; then
+    echo "[$(stamp)] $paper_failure"
+    paper_failure=""
+  fi
+  if [ "$paper_code" -eq 0 ] && [ -z "$paper_failure" ]; then
     echo "[$(stamp)] ok   soak"
   else
     echo "[$(stamp)] soak not yet passing:"; echo "$output" | sed "s/^/           /"
-    paper_failure="$(printf '%s\n' "$output" | awk '/PAPER_(ACCOUNT|HEALTH)_FAIL / { print }')"
   fi
 elif [ -f "$HOME/Library/LaunchAgents/com.beidou.paper-l3.plist" ]; then
   paper_failure="Paper L3 已配置但缺少周期账本"
@@ -261,9 +320,11 @@ fi
 # 之前、不在任何 $failed 分支里（tests/live/test_the_check_job_pings_regardless_of_its_result.py 按文本与
 # /bin/bash 桩测两头钉住）。
 # URL 是能压住告警的令牌，与 notify 的 webhook 同一个理由不上 argv：`ps` 读得到 argv。printf 是 builtin，
-# URL 经管道进 curl 的 `--config -`。curl 的报错只带主机、不带路径（curl 8.7.1 实测 404、503、拒连、DNS 四种）。
+# URL 经管道进 curl 的 `--config -`。有的 curl 在 HTTP 404 后仍退出 0，因此同时核对 HTTP 状态。
 if [ -n "${BEIDOU_DEADMAN_CHECK_URL:-}" ]; then
-  printf 'url = "%s"\n' "$BEIDOU_DEADMAN_CHECK_URL" | curl -fsS -m 10 --retry 2 --config - >/dev/null \
-    || echo "[$(stamp)] dead-man ping failed"
+  deadman_status="$(printf 'url = "%s"\n' "$BEIDOU_DEADMAN_CHECK_URL" \
+    | curl -q -s -m 10 --retry 2 --config - --output /dev/null --write-out '%{http_code}' 2>/dev/null)" \
+    || deadman_status=""
+  [[ "$deadman_status" == 2[0-9][0-9] ]] || echo "[$(stamp)] dead-man ping failed"
 fi
 exit "$failed"

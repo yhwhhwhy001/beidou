@@ -253,3 +253,28 @@ def test_lifecycle_evidence_drops_only_the_verified_terminal_tail() -> None:
     assert pit_coverage(panel, adjusted)["complete"]
     with pytest.raises(ValueError, match="stored last bar"):
         apply_terminal_bars(panel, membership, {symbol: row | {"last_bar_open": index[0].isoformat()}})
+
+
+async def test_blank_timeout_reports_last_transport_phase_without_dumping_requests(world: dict[str, Any]) -> None:
+    engine, store = world["engine"], world["store"]
+    await engine.startup()
+
+    async def timed_out(bar: int) -> None:
+        engine._cycle_record = {
+            "network": [
+                {
+                    "host": "fapi.binance.com",
+                    "path": "/fapi/v1/time",
+                    "failure_kind": "dns_tcp",
+                    "request_id": "detail",
+                },
+                {"failure_kind": "cancelled"},
+            ]
+        }
+        raise TimeoutError()
+
+    engine.run_cycle = timed_out
+    assert await engine.guarded_cycle(world["bar"]) is None
+    error = store.read_heartbeat()["error"]
+    assert error == store.read_jsonl(store.cycles_path)[-1]["error"]
+    assert "dns_tcp fapi.binance.com/fapi/v1/time" in error and "detail" not in error

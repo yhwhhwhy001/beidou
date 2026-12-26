@@ -88,7 +88,13 @@ def service() -> Iterator[tuple[str, list[str]]]:
 
 
 def _run(
-    tmp_path: Path, *, beidou_exit: int, url: str | None, beidou_script: str | None = None
+    tmp_path: Path,
+    *,
+    beidou_exit: int,
+    url: str | None,
+    beidou_script: str | None = None,
+    paper_output: str | None = None,
+    cumulative: bool = False,
 ) -> tuple[subprocess.CompletedProcess[str], str]:
     """The real run_check.sh in a fake repo: every `beidou` call exits `beidou_exit`, curl logs its argv.
 
@@ -100,6 +106,21 @@ def _run(
     for directory in (repo / "deploy", repo / ".venv" / "bin", home, fake_bin):
         directory.mkdir(parents=True)
     shutil.copy(CHECK, repo / "deploy" / "run_check.sh")
+    if paper_output is not None:
+        paper = repo / ".beidou" / "paper-l3"
+        paper.mkdir(parents=True)
+        (paper / "cycles.jsonl").touch()
+        if cumulative:
+            (paper / "observation-cumulative.json").touch()
+        beidou_script = f"""#!/bin/sh
+if [ "$1 $2" = 'live soak' ]; then
+  cat <<'PAPER_OUTPUT'
+{paper_output}
+PAPER_OUTPUT
+  exit 1
+fi
+exit 0
+"""
     stubs = {
         repo / ".venv" / "bin" / "beidou": beidou_script or f'#!/bin/sh\necho "stub beidou $*"\nexit {beidou_exit}\n',
         repo / ".venv" / "bin" / "python": f'#!/bin/sh\nexec "{sys.executable}" "$@"\n',
@@ -220,6 +241,7 @@ fi
 echo 'verify attempt' >&2
 if [ ! -e verify-attempted ] || [ '{int(still_unavailable)}' = 1 ]; then
   touch verify-attempted
+  echo 'verbose network diagnostic' >&2
   echo 'Error: {first_error}' >&2
   exit 1
 fi
@@ -230,4 +252,64 @@ echo '{{"max_contribution_diff": 0.0}}'
     assert result.stderr.count("verify attempt") == expected_attempts
     assert ("waiting 45 seconds before retry" in result.stderr) == (expected_attempts == 2)
     assert ("FAIL verify:" in result.stdout) == bool(expected_exit)
+    assert "verbose network diagnostic" in result.stderr
+    assert "verbose network diagnostic" not in result.stdout
     assert ("重试后通过" in result.stdout) == (expected_exit == 0)
+
+
+@pytest.mark.parametrize(
+    ("cumulative", "observation", "wallet", "expected_failure"),
+    [
+        (False, "", True, ""),
+        (True, "", True, ""),
+        (True, "事务链     BROKEN", True, "事务链"),
+        (True, "  ! ERROR cycle decided something: 2026-12-15", True, "ERROR cycle"),
+        (False, "", False, "钱包"),
+        (False, "Traceback: process interrupted", True, "中断"),
+    ],
+    ids=[
+        "legacy-round-awaiting-time",
+        "historical-chain-does-not-fail-active-round",
+        "active-round-transaction-chain-broken",
+        "error-cycle-acted",
+        "wallet-readback-missing",
+        "reader-crashed-after-printing",
+    ],
+)
+def test_paper_monitor_distinguishes_pending_observation_from_failure(
+    tmp_path: Path, cumulative: bool, observation: str, wallet: bool, expected_failure: str
+) -> None:
+    history = "soak     73 cycles, 2.99/7 days\nL3 判据     FAIL\n事务链     BROKEN\n" if cumulative else ""
+    progress = "累计有效时长 69.00/168 小时，完整周期 70 个\n" if cumulative else ""
+    active = "soak     72 cycles, 2.88/7 days\nERROR 连段   PASS\nL3 判据     FAIL\n"
+    if cumulative and "事务链" not in observation:
+        active += "事务链     closed\n"
+    account = "Paper 钱包及收入归因对账通过\n" if wallet else ""
+    result, _ = _run(
+        tmp_path,
+        beidou_exit=0,
+        url=None,
+        paper_output=history + progress + active + observation + "\n" + account,
+        cumulative=cumulative,
+    )
+
+    assert result.returncode == bool(expected_failure), result.stdout + result.stderr
+    assert ("FAIL paper-wallet:" in result.stdout) == bool(expected_failure)
+    if expected_failure:
+        assert any(expected_failure in line for line in result.stdout.splitlines() if "FAIL paper-wallet:" in line)
+
+
+@pytest.mark.parametrize("health_failure", [False, True])
+def test_historical_streak_blocks_paper_without_masking_current_health(tmp_path: Path, health_failure: bool) -> None:
+    rows = """累计有效时长 290.00/168 小时，完整周期 291 个
+soak     308 cycles, 12.08/7 days
+ERROR 连段   FAIL
+L3 判据     FAIL
+事务链     closed
+Paper 钱包及收入归因对账通过"""
+    if health_failure:
+        rows += "\nPAPER_HEALTH_FAIL 观察轮末次周期已过期或位于未来"
+    result, _ = _run(tmp_path, beidou_exit=0, url=None, paper_output=rows, cumulative=True)
+    assert result.returncode == int(health_failure)
+    assert ("BLOCKED Paper L3" in result.stdout) != health_failure
+    assert ("FAIL paper-wallet:" in result.stdout) == health_failure

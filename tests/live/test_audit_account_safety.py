@@ -150,3 +150,23 @@ def test_runtime_digest_observes_parameters_outside_construction() -> None:
     original = runtime_profile_digest(params)
     assert original != runtime_profile_digest(params | {"pool": {"liquidity_window": 1}})
     assert original != runtime_profile_digest(params | {"market_data": {"history_bars": 1499}})
+
+
+def test_paper_status_fingerprints_the_explicit_run_directory(tmp_path, monkeypatch):
+    from click.testing import CliRunner
+
+    from beidou_cli.live_cmd import live_status, load_profile
+    from beidou_live.state import StateStore
+
+    for name in ("BEIDOU_ALERTS_WEBHOOK_URL", "BEIDOU_ALERTS_WEBHOOK_URL_2"):
+        monkeypatch.delenv(name, raising=False)
+    profile = load_profile("config/live.demo.yaml")
+    directory = str(tmp_path / "paper-test")
+    profile["paths"]["state_dir"] = directory
+    monkeypatch.setattr("beidou_cli.live_cmd.clock_skew_seconds", lambda *args, **kwargs: None)
+    for drift in (False, True):
+        expected = "changed" if drift else runtime_profile_digest(profile)
+        StateStore(directory).heartbeat({"phase": "OK", "runtime_profile": expected})
+        result = CliRunner().invoke(live_status, ["--paper", "--state-dir", directory, "--check"])
+        assert "没有成功完成的交易周期" in result.output, result.exception
+        assert ("运行参数及输入文件与磁盘不一致" in result.output) == drift
