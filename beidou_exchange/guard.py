@@ -162,13 +162,6 @@ class WriteGuard:
         """
         return any(path.exists() for path in self.kill_switch_paths)
 
-    def engage_kill_switch(self, reason: str = "") -> Path:
-        if self.kill_switch_path is None:
-            raise GuardError("no kill switch path configured")
-        self.kill_switch_path.parent.mkdir(parents=True, exist_ok=True)
-        self.kill_switch_path.write_text(reason or "engaged\n", encoding="utf-8")
-        return self.kill_switch_path
-
     def authorize(self, method: str, path: str, params: Mapping[str, Any]) -> None:
         method = method.upper()
         if method not in MUTATING_METHODS:

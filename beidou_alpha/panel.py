@@ -338,6 +338,3 @@ class Panel:
     def select(self, symbols: Iterable[str]) -> Panel:
         chosen = [symbol for symbol in symbols if symbol in self.close.columns]
         return self._map(lambda frame: frame[chosen])
-
-    def latest_bar(self) -> pd.Timestamp:
-        return pd.Timestamp(self.close.index[-1])

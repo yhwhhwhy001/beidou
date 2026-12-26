@@ -29,9 +29,6 @@ import pandas as pd
 from beidou_data.metrics import REST_SOURCES, parse_rest_rows, period_ms, rest_stamp_offset_ms
 from beidou_data.store import MetricsStore
 
-#: Kept so anything naming the open-interest page by hand still resolves; the poll uses `REST_SOURCES`.
-METRICS_PATH = REST_SOURCES[0][0]
-
 
 class _Getter(Protocol):
     async def get(self, path: str, params: Mapping[str, Any] | None = None) -> Any: ...

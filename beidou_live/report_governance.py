@@ -10,7 +10,7 @@ enforced (§14, Q5).
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -22,7 +22,7 @@ from beidou_live.report_common import _fmt_pct, _parsed
 FLIP_HORIZON_DAYS = 7
 
 
-def dated_switch_block(day: str, *, gate: Callable[[Path], Sequence[str]] | None = None) -> dict[str, Any]:
+def dated_switch_block(day: str) -> dict[str, Any]:
     """The checkout's dated switches that flip in the week from the start of this report's UTC day.
 
     From the START of the day, not from now: a day's report then comes out the same bytes whenever it is
@@ -31,8 +31,7 @@ def dated_switch_block(day: str, *, gate: Callable[[Path], Sequence[str]] | None
 
     The rows are `beidou_governance.calendar`'s, read off the working directory's files: the same rows
     `beidou governance calendar` prints, filtered and nothing else, so the two cannot disagree about what
-    a switch does.  `gate` is the startup gate; without it the bridge reads `pending`, the answer a
-    switch that might bite gets.  Reported only, never an alert: nothing about a date can be done inside
+    a switch does.  Reported only, never an alert: nothing about a date can be done inside
     the hour, and the construction-cadence count showed what a standing fact on the paging path costs.
     """
     # Here, not at the top: until 2026-09-28 `beidou live run` loaded this module through `live_cmd` -> `reports`.
@@ -41,7 +40,7 @@ def dated_switch_block(day: str, *, gate: Callable[[Path], Sequence[str]] | None
 
     start = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=UTC)
     until = start + timedelta(days=FLIP_HORIZON_DAYS)
-    rows = dated_switches(repo=Path("."), now=start, gate=gate, until=until)
+    rows = dated_switches(repo=Path("."), now=start, until=until)
     flips = [row.as_dict() for row in rows if row.at > start]
     return {"from": start.isoformat(), "until": until.isoformat(), "flips": flips}
 

@@ -58,13 +58,6 @@ from beidou_alpha.validation.verdict import decide
 from beidou_alpha.validation.walk_forward import Fold, param_key, walk_forward_evaluate, walk_forward_folds
 from beidou_cli.research_feature_store import with_feature_store
 from beidou_cli.research_ledger_io import _trial_signature
-
-# The panel layer now lives in `beidou_cli/research_panel.py` (M6 step 1) and is re-exported here.
-# Twenty-nine scripts under `scratchpad/` - the reproductions behind D-035's ladder bootstrap, P26,
-# P29, P32, D-039's band sweep and the exit reachability tables - import `_load`, `_membership` and
-# `_resolve_symbols` from THIS module, and a dozen tests import the others.  Moving the definitions
-# without keeping the addresses would have made a move-only commit break the evidence base, so the
-# addresses stay until the sink step gives those names a home outside `beidou_cli` entirely.
 from beidou_governance.policy import Policy
 from beidou_live.composition import (
     load_registry,

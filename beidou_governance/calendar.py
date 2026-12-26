@@ -15,14 +15,11 @@ shape R10 forbids, and the readers already do what their dates tell them.
 
 * `past` - the date is behind `now`, so its reader has already flipped (or would have, had it run).
 * `inert` - the date is ahead, but reaching it changes nothing, because what it gates was settled some
-  other way.  Only claimed where the reader's OWN condition can be asked today: the startup gate for the
-  bridge, the equality the test asserts for the single-window opening, `applied` for a window change.
+  other way, such as an already applied window change.
 * `pending` - the date is ahead and reaching it changes what its reader does.  Also the answer whenever
   inertness could not be asked: a switch that might bite is reported as one that will.
 
-The rows are those of `docs/analysis/2026-09-28-production-refactor-execution-plan.md` §3.6, plus the
-batch-window rollover, which a full-tree grep for dates in assignment position turned up and the plan
-did not list: `WINDOW_ANCHOR` changes what `research mine` and the admission gate allow every 30 days.
+The calendar tracks batch windows, reopen conditions, queued changes and probe reviews.
 """
 
 from __future__ import annotations
@@ -37,18 +34,14 @@ from typing import Literal
 from beidou_alpha.registry import MAIN_BOOK, parse_registry
 from beidou_governance import reopen, window_changes
 from beidou_governance.admission import window_start
-from beidou_governance.policy import STANDING_MINE_ROUNDS, Policy
-from beidou_governance.promote import Gate
+from beidou_governance.policy import Policy
 from beidou_governance.reopen import instant
 from beidou_shared.config import load_yaml
 
-LAUNCHER = "deploy/run_live.sh"
-POLICY = "beidou_governance/policy.py"
 ADMISSION = "beidou_governance/admission.py"
 REGISTRY = "config/alpha_registry.yaml"
-FREEZE = "tests/live/test_the_construction_is_frozen_until_the_holdout_matures.py"
 #: Every file a row can come from, for whoever needs a checkout the calendar can read.
-SOURCES = (LAUNCHER, POLICY, ADMISSION, reopen.LIST, window_changes.LIST, REGISTRY, FREEZE)
+SOURCES = (ADMISSION, reopen.LIST, window_changes.LIST, REGISTRY)
 
 Status = Literal["pending", "inert", "past"]
 
@@ -78,31 +71,20 @@ def dated_switches(
     repo: Path,
     registry_path: str = REGISTRY,
     now: datetime,
-    gate: Gate | None = None,
     until: datetime | None = None,
 ) -> list[DatedSwitch]:
-    """The checkout's dated switches, soonest first.  Reads files; writes nothing, runs nothing.
-
-    `gate` is the armed startup gate (`governance_cmd._gate`), asked of `repo / registry_path` to learn
-    whether the bridge's expiry would bite.  It is injected because the gate lives in `beidou_live` and
-    this package may not import it - the same reason `promote.apply` takes it.  `until` drops the rows
-    after it, and is checked before the gate is asked, so a report looking a week ahead does not pay for a
-    question about a date it will not print.
-    """
+    """Read the checkout’s dated switches through the inclusive horizon, soonest first."""
     rows = [
-        *_bridge(repo, registry_path, now, gate, until),
-        *_opening(repo, now),
         *_window_rollover(repo, now),
         *_reopen(repo, now),
         *_window_changes(repo, now),
         *_probe_reviews(repo, registry_path, now),
-        *_freeze(repo, now),
     ]
     return sorted((row for row in rows if until is None or row.at <= until), key=lambda row: (row.at, row.source))
 
 
 def _status(at: datetime, now: datetime, *, settled: bool = False) -> Status:
-    """`past` from the instant itself on: every reader here compares with `>=` or its shell equivalent."""
+    """`past` from the instant itself on: every reader here compares with `>=`."""
     if at <= now:
         return "past"
     return "inert" if settled else "pending"
@@ -115,11 +97,7 @@ def _lines(repo: Path, relative: str) -> list[str]:
 
 
 def _dated_constant(repo: Path, relative: str, name: str) -> tuple[datetime, str] | None:
-    """A top-level `NAME = "..."` (python) or `NAME="..."` (shell): its instant and its `file:line`.
-
-    Read as text, not imported: the test file is not importable from a package, the launcher is not
-    python, and an import would read the running code rather than the checkout at `repo`.
-    """
+    """Read the dated constant from the selected checkout and record its source line."""
     pattern = re.compile(rf'^{re.escape(name)}\s*=\s*"([^"]+)"')
     for number, line in enumerate(_lines(repo, relative), 1):
         if (match := pattern.match(line)) and (at := instant(match.group(1))):
@@ -144,72 +122,6 @@ def _where(relative: str, lines: Sequence[str], entry_id: str, key: str) -> str:
         elif inside and field.match(line):
             return f"{relative}:{number}"
     return f"{relative} {entry_id}.{key}"
-
-
-def _bridge(
-    repo: Path, registry_path: str, now: datetime, gate: Gate | None, until: datetime | None
-) -> list[DatedSwitch]:
-    """D-041: `run_live.sh` passes `--allow-unvalidated` to every armed start before `BRIDGE_UNTIL`.
-
-    Inert exactly when the startup gate is clean - not when tsmom's `evidence.verdict` reads PASS or
-    WEAK_PASS, the proxy the plan proposed.  The flag waives `live_cmd`'s `if problems or
-    dataset.blocking`, and the verdict is one input to the first half (beside the report's existence,
-    digest, params and construction) and none of the second.  The bridge was built on 2026-09-18 for a
-    membership rebuild as much as for a FAIL, and a rebuild before the date would leave the verdict
-    reading WEAK_PASS over a start that cannot happen.
-    """
-    found = _dated_constant(repo, LAUNCHER, "BRIDGE_UNTIL")
-    if found is None:
-        return []
-    at, source = found
-    why = ""
-    status: Status = "past"
-    if at > now:
-        if until is not None and at > until:
-            return []
-        if gate is None:
-            status, why = "pending", "；本次没问 startup gate，挡不挡不知道"
-        else:
-            problems = list(gate(repo / registry_path))
-            status = "pending" if problems else "inert"
-            why = (
-                f"；startup gate 今天挡 {len(problems)} 条：{problems[0]}"
-                if problems
-                else "；startup gate 今天干净，到期不改任何事"
-            )
-    return [
-        DatedSwitch(
-            at,
-            source,
-            f"{LAUNCHER}（launchd 每次 armed 启动）",
-            f"armed 启动不再带 --allow-unvalidated，startup gate 挡住就起不来{why}",
-            status,
-        )
-    ]
-
-
-def _opening(repo: Path, now: datetime) -> list[DatedSwitch]:
-    """0.3.1's one-window fifth mine round.  Inert while the standing value already equals the number.
-
-    The imported rule set, not the text at `repo`: the reader is a test that imports it, and the equality
-    is between a dataclass default and a module constant, which only an import evaluates faithfully.
-    """
-    found = _dated_constant(repo, POLICY, "SINGLE_WINDOW_MINE_OPENING_ENDS")
-    if found is None:
-        return []
-    at, source = found
-    rounds = Policy().max_mine_rounds_per_window
-    settled = rounds == STANDING_MINE_ROUNDS
-    return [
-        DatedSwitch(
-            at,
-            source,
-            "tests/governance/test_the_single_window_mine_opening_is_returned.py",
-            f"到期起这条测试断言 max_mine_rounds_per_window == STANDING_MINE_ROUNDS；今天 {rounds} "
-            + (f"== {STANDING_MINE_ROUNDS}，已相等" if settled else f"!= {STANDING_MINE_ROUNDS}，到期当天 CI 变红"),
-            _status(at, now, settled=settled),
-        )
-    ]
 
 
 def _window_rollover(repo: Path, now: datetime) -> list[DatedSwitch]:
@@ -303,12 +215,3 @@ def _probe_reviews(repo: Path, registry_path: str, now: datetime) -> list[DatedS
             )
         )
     return rows
-
-
-def _freeze(repo: Path, now: datetime) -> list[DatedSwitch]:
-    found = _dated_constant(repo, FREEZE, "FREEZE_ENDS")
-    if found is None:
-        return []
-    at, source = found
-    consequence = "到期起这条测试自动变惰：不再断言 shipped 构造等于 FROZEN_CONSTRUCTION"
-    return [DatedSwitch(at, source, FREEZE, consequence, _status(at, now))]

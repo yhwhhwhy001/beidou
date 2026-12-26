@@ -378,7 +378,7 @@ def registry_dataset_problems(
 
     ``validate`` has written a manifest into every report since D-024 and nothing ever read one back,
     so the stale-evidence pointer it exists to catch could not be caught.  This is the reader; the
-    severity split it relies on is documented in :data:`beidou_data.manifest.BLOCKING_FIELDS`.
+    severity split it relies on is documented in :class:`beidou_data.manifest.ManifestCheck`.
 
     A missing or unreadable report is left alone - ``registry_evidence_problems`` already reports it,
     and one fault should be named once.

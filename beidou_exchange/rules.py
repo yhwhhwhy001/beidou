@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal
+from decimal import ROUND_DOWN, Decimal
 
 from beidou_shared.types import InstrumentRules
 
@@ -18,14 +18,6 @@ def quantize_qty(quantity: float | Decimal, rules: InstrumentRules) -> Decimal:
     if quantized < rules.min_qty:
         return Decimal("0")
     return quantized
-
-
-def quantize_price(price: float | Decimal, rules: InstrumentRules) -> Decimal:
-    tick = rules.tick_size
-    raw = Decimal(str(price))
-    if tick <= 0:
-        return raw
-    return ((raw / tick).to_integral_value(rounding=ROUND_HALF_UP) * tick).quantize(tick)
 
 
 def meets_min_notional(quantity: Decimal, price: float, rules: InstrumentRules) -> bool:
