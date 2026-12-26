@@ -54,6 +54,23 @@ def test_walk_forward_picks_params_on_train_only() -> None:
     assert len(result.oos_returns) == 600
 
 
+def test_walk_forward_scores_only_the_selected_series_out_of_sample() -> None:
+    # The losing series would win on the test bars. Only its training slice should reach the scorer.
+    nets = {"a": pd.Series([2, 2, 1, 1]), "b": pd.Series([0, 0, 9, 9])}
+    scored = []
+
+    def score(series: pd.Series, _bars_per_year: float) -> float:
+        scored.append(series.tolist())
+        return float(series.mean())
+
+    result = walk_forward_evaluate(
+        nets, {k: {"id": k} for k in nets}, walk_forward_folds(4, 1, min_train=2), 8760.0, select=score
+    )
+    assert scored == [[2, 2], [0, 0], [1, 1]]
+    assert result.folds[0].test_sharpe == 1.0
+    pd.testing.assert_series_equal(result.oos_returns, nets["a"].iloc[2:])
+
+
 def test_normal_helpers() -> None:
     assert math.isclose(normal_cdf(normal_ppf(0.975)), 0.975, abs_tol=1e-7)
     assert math.isclose(normal_ppf(0.5), 0.0, abs_tol=1e-9)

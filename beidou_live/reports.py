@@ -173,7 +173,6 @@ def daily_payload(
     exits: ExitParams | None = None,
     fidelity: ReplayInputs | None = None,
     now: datetime | None = None,
-    gate: Callable[[Path], Sequence[str]] | None = None,
     ledger: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     cycles = [row for row in store.read_jsonl(store.cycles_path) if _day_of(row) == day]
@@ -352,8 +351,7 @@ def daily_payload(
             now_ms=_day_end_ms(day),
             usdt_equity=(latest(cycles, "collateral") or {}).get("usdt_equity"),
         ),
-        # E-PR16: the week's date flips, off the checkout's files.  `gate` lets the bridge read `inert`.
-        "dated_switches": dated_switch_block(day, gate=gate),
+        "dated_switches": dated_switch_block(day),
         # 2026-09-29: gate verdicts appended in the checkout and never committed (#239 found two).  Reported only.
         "uncommitted_verdicts": ledger,
         "dataset": _dataset_block(dataset),

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 from collections.abc import Callable
 
 import numpy as np
@@ -48,10 +47,6 @@ def realized_vol_warmup(window: int | None) -> int:
 def ewm_vol(close: pd.DataFrame, halflife: int = 24) -> pd.DataFrame:
     simple = close.pct_change()
     return simple.pow(2).ewm(halflife=halflife, min_periods=halflife).mean().pow(0.5)
-
-
-def annualize_vol(vol: pd.DataFrame, bars_per_year: float) -> pd.DataFrame:
-    return vol * math.sqrt(bars_per_year)
 
 
 # The anchor every re-fit cadence is measured from.  Absolute on purpose: see `refit_boundaries`.
@@ -334,7 +329,3 @@ def taker_buy_ratio(taker_buy_quote: pd.DataFrame, quote_volume: pd.DataFrame, w
 def funding_per_bar_to_8h(funding: pd.DataFrame, window_bars: int) -> pd.DataFrame:
     """Sum of settled funding over a trailing window (fraction), e.g. 24 bars of 1h = 3 settlements."""
     return funding.rolling(window_bars, min_periods=1).sum()
-
-
-def clip_unit(frame: pd.DataFrame) -> pd.DataFrame:
-    return frame.clip(-1.0, 1.0)

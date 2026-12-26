@@ -30,16 +30,6 @@ from beidou_data.store import FundingStore, KlineStore
 
 MANIFEST_FIELDS = ("membership", "universe", "klines", "funding")
 
-BLOCKING_FIELDS = ("membership", "universe")
-"""The fields whose movement can change what the data *means* rather than how much of it there is.
-
-``membership`` blocks unless the evidence window and every recorded member set are preserved. A
-rebuild at another cadence (P12) makes a cited result a statement about a different book.  ``universe``
-blocks conditionally - see :func:`_universe_drift_blocks`.  ``klines`` and ``funding`` never block,
-because the daily sync appends bars to both; refusing on that would refuse every start after a sync and
-teach the operator to pass ``--allow-unvalidated`` permanently, which costs more than it buys.
-"""
-
 MANIFEST_VERSION = 2
 """1 -> 2 (D-040): under v1 the funding fact read ``{0, 0, _digest({})}`` whether the archive held 231
 files or none, so a v1 zero is unreadable and a v2 zero is a measurement.  Stamped rather than inferred,
@@ -237,8 +227,9 @@ def _universe_drift_blocks(
 class ManifestCheck:
     """A manifest comparison split by what the caller should do about it.
 
-    ``blocking`` is drift in :data:`BLOCKING_FIELDS`.  ``advisory`` is everything else: store growth,
-    and provenance that was never recorded at all.  Provenance is advisory on purpose and by
+    Membership drift blocks unless the evidence window and recorded member sets are preserved.
+    Universe changes block according to ``_universe_drift_blocks``. Kline and funding store growth
+    and unrecorded provenance are advisory.  Provenance is advisory on purpose and by
     precedent - ``construction_problems`` skips reports written before ``validate`` recorded a
     ``portfolio`` block, so that adding a gate dimension never stops what is already in flight.
     """

@@ -449,38 +449,19 @@ beidou live restore-check "$HOME/Library/Application Support/beidou/backup/live-
   `beidou live flatten --yes`，回不去就在交易所界面手动处理。宿主外的自动平仓是 WP-R2，还没做。
 - `beidou-check`：巡检停了，循环可能还活着。看 `launchctl list | grep com.beidou` 与 `check.stdout.log` 最后几行。
 
-## D-041 bridge 到期（2026-10-13）
+## Demo 启动时的证据检查
 
-**切换之后（2026-09-27 的切换 PR，分支 `live/k0175-switch-after-1013`）**：k 改为 0.175，tsmom 指向 k = 0.175 上的
-WEAK_PASS 证据，证据门清门；`tests/shipped_evidence.py` 的 exemption 已删除。bridge 那一段按设计留在脚本里，
-过期后不再生效；`BRIDGE_UNTIL` 改由 `test_the_bridge_stays_expired_on_the_date_it_was_given` 钉住。构造冻结原定
-10-13 到期，操作者 2026-09-27 裁定提前到当天结束，本切换随即合入（理由与代价见 `FREEZE_ENDS` 的注释与 RESEARCH_LOG
-同日一节）；新构造要等下一次重启才进循环。本节以下是切换之前写的处置，证据再次不清门时仍然适用。
+D-041 临时豁免已于 2026-10-13 到期。`deploy/run_live.sh` 不再按日期添加
+`--allow-unvalidated`。启动器的默认参数和额外参数传递由 `tests/cli/test_demo_launcher.py` 检查。
+历史裁定见 [10 月 13 日切换分析](analysis/2026-09-25-october-13-readiness.md)。
 
-2026-10-13T00:00Z（北京 08:00）起，`deploy/run_live.sh` 不再给 armed 启动传 `--allow-unvalidated`，严格的
-证据门回来。同一刻，`tests/shipped_evidence.py` 的 exemption 与构造冻结也到期。分析、选项与裁定表在
-`docs/analysis/2026-09-25-october-13-readiness.md`；操作者 09-25 的裁定记在 RESEARCH_LOG「操作者四条裁定」一节。
+如果启动失败，先看 `~/Library/Application Support/beidou/live.stderr.log` 的具体拒绝原因，
+核对 registry 引用的验证报告和数据清单。进程停止期间，策略不会检查退出条件。
+按账户的应急流程核对持仓和挂单，确认风险由谁接管。修复证据问题后再按下节核对重启条件。
 
-- 在跑的进程不受影响。受影响的是 10-13 之后的下一次启动。
-- bash 3.2 展开空数组的缺陷已由 #137 修掉，09-25 已快进主 checkout。launchd 读的就是主 checkout 里这份脚本。
-- 证据还没清门时，下一次 armed 启动会以 `tsmom: evidence verdict FAIL does not allow live use` 失败，launchd
-  每 60 秒重试一次。循环不在，持仓就没有退出检查：止盈止损从不在交易所挂单。
-- 10-13 起 CI 至少 9 条测试红，都跟 exemption 到期有关。那不是代码坏了，处理方式跟着 D-041 的裁定走。
-
-**10-12 之前**：
-
-- 确认主 checkout 含 #137：`grep -n 'BRIDGE\[@\]+' deploy/run_live.sh` 能找到一行。
-- 用 `ps -eo pid,lstart,command | grep "live run"` 确认在跑的进程是 10-13 之前起的。
-- 证据修好之前，不做有意重启。
-
-**10-13 之后循环起不来时**：
-
-- 症状：`~/Library/Application Support/beidou/live.stderr.log` 里先有 `bridge EXPIRED`，接着是证据门的拒绝；
-  每小时巡检报「心跳已过期」，阈值 4,000 秒（2026-09-25 起；循环停在某根 bar 之后，下一次 :10 就会报）。
-- 先平仓：`beidou live flatten --yes`。它不经过证据门，会挂上持久的 kill switch。恢复要先
-  `beidou live kill-switch --release`，再启动，那时仍要过证据门。
-- 不要为了让循环起来去改 `BRIDGE_UNTIL`。挪日期就是延长 bridge，是治理裁定。切换之前它与 `EXEMPT_UNTIL`
-  由测试钉成相等；exemption 删除之后，由 `test_the_bridge_stays_expired_on_the_date_it_was_given` 钉住。
+`beidou governance calendar` 从 `--root` 指定的仓库读取批次窗口、重开条件、排队变更和
+探针复核日期。旧的 `--profile` 和 `--data-root` 仅用于判断临时豁免是否影响启动，已移除。
+查看未来 30 天可运行 `beidou governance calendar --days 30 --json`。
 
 ## 改了 registry / profile 之后
 

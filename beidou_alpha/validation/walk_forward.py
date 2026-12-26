@@ -79,10 +79,7 @@ def walk_forward_folds(
 class FoldOutcome:
     fold: Fold
     chosen_params: dict[str, Any]
-    train_sharpe: float | None
     test_sharpe: float | None
-    test_return: float
-    test_drawdown: float
 
 
 @dataclass
@@ -90,8 +87,6 @@ class WalkForwardResult:
     folds: list[FoldOutcome]
     oos_returns: pd.Series
     param_keys: list[str]
-    is_sharpes: dict[str, list[float | None]] = field(default_factory=dict)
-    oos_sharpes: dict[str, list[float | None]] = field(default_factory=dict)
     # kept so one configuration's own OOS series can be rebuilt after the fact (F3)
     net_returns_by_params: dict[str, pd.Series] = field(default_factory=dict)
 
@@ -171,8 +166,6 @@ def walk_forward_evaluate(
     length = len(next(iter(net_returns_by_params.values())))
     outcomes: list[FoldOutcome] = []
     oos_parts: list[pd.Series] = []
-    is_table: dict[str, list[float | None]] = {key: [] for key in keys}
-    oos_table: dict[str, list[float | None]] = {key: [] for key in keys}
     for fold in folds:
         if fold.test_end > length:
             raise ValueError("fold exceeds series length")
@@ -181,9 +174,6 @@ def walk_forward_evaluate(
         for key in keys:
             series = net_returns_by_params[key]
             train_score = select(series.iloc[fold.train_slice], bars_per_year)
-            test_score = select(series.iloc[fold.test_slice], bars_per_year)
-            is_table[key].append(train_score)
-            oos_table[key].append(test_score)
             if train_score is not None and train_score > best_score:
                 best_score = train_score
                 best_key = key
@@ -194,10 +184,7 @@ def walk_forward_evaluate(
             FoldOutcome(
                 fold=fold,
                 chosen_params=dict(params_by_key[chosen]),
-                train_sharpe=None if best_key is None else float(best_score),
                 test_sharpe=select(test_series, bars_per_year),
-                test_return=compound(test_series),
-                test_drawdown=max_drawdown(test_series),
             )
         )
     oos = pd.concat(oos_parts) if oos_parts else pd.Series(dtype=float)
@@ -205,8 +192,6 @@ def walk_forward_evaluate(
         folds=outcomes,
         oos_returns=oos,
         param_keys=keys,
-        is_sharpes=is_table,
-        oos_sharpes=oos_table,
         net_returns_by_params=dict(net_returns_by_params),
     )
 

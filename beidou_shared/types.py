@@ -23,10 +23,6 @@ class Side(StrEnum):
     def sign(self) -> int:
         return 1 if self is Side.BUY else -1
 
-    @property
-    def opposite(self) -> Side:
-        return Side.SELL if self is Side.BUY else Side.BUY
-
     @staticmethod
     def for_delta(delta_qty: float) -> Side:
         """Side that moves a position by ``delta_qty`` base units."""
@@ -80,10 +76,6 @@ class Position:
         if self.venue_notional is not None:
             return self.venue_notional
         return self.qty * self.mark_price
-
-    @property
-    def is_flat(self) -> bool:
-        return self.qty == 0.0
 
 
 @dataclass(frozen=True, slots=True)

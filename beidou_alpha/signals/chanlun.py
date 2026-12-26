@@ -90,46 +90,6 @@ class ChanlunParams:
 class _Merged:
     high: float
     low: float
-    index: int  # the ORIGINAL bar index this merged bar ends on
-
-
-def _merge(highs: np.ndarray, lows: np.ndarray, upto: int) -> list[_Merged]:
-    """包含关系, left to right.  Only bars <= ``upto`` are ever read."""
-    merged: list[_Merged] = []
-    direction = 1
-    for i in range(upto + 1):
-        high, low = float(highs[i]), float(lows[i])
-        if not merged:
-            merged.append(_Merged(high, low, i))
-            continue
-        last = merged[-1]
-        contains = high >= last.high and low <= last.low
-        contained = high <= last.high and low >= last.low
-        if not (contains or contained):
-            direction = 1 if high > last.high else -1
-            merged.append(_Merged(high, low, i))
-            continue
-        if direction > 0:
-            last.high, last.low = max(high, last.high), max(low, last.low)
-        else:
-            last.high, last.low = min(high, last.high), min(low, last.low)
-        last.index = i
-    return merged
-
-
-def _fractals(merged: Sequence[_Merged]) -> list[tuple[int, int, float, int]]:
-    """(kind, merged position, price, confirming ORIGINAL index).  ``kind`` is +1 top, -1 bottom.
-
-    The confirming index is the bar after the peak, because that is when the peak is knowable.
-    """
-    out: list[tuple[int, int, float, int]] = []
-    for i in range(1, len(merged) - 1):
-        left, here, right = merged[i - 1], merged[i], merged[i + 1]
-        if here.high > left.high and here.high > right.high:
-            out.append((1, i, here.high, right.index))
-        elif here.low < left.low and here.low < right.low:
-            out.append((-1, i, here.low, right.index))
-    return out
 
 
 @dataclass(frozen=True)
@@ -140,67 +100,6 @@ class _Leg:
     high: float
     low: float
     confirmed_at: int
-
-
-def _pens(fractals: Sequence[tuple[int, int, float, float]], min_bars: int) -> list[_Leg]:
-    pens: list[_Leg] = []
-    if not fractals:
-        return pens
-    anchor = fractals[0]
-    for candidate in fractals[1:]:
-        kind, position, price, confirm = candidate
-        anchor_kind, anchor_position, anchor_price, _ = anchor
-        if kind == anchor_kind:
-            # Same-side fractal: keep the more extreme one, which is the textbook's "取更高的顶".
-            if (kind > 0 and price > anchor_price) or (kind < 0 and price < anchor_price):
-                anchor = candidate
-            continue
-        if position - anchor_position < min_bars:
-            continue
-        pens.append(
-            _Leg(
-                direction=1 if kind > 0 else -1,
-                high=max(price, anchor_price),
-                low=min(price, anchor_price),
-                confirmed_at=int(confirm),
-            )
-        )
-        anchor = candidate
-    return pens
-
-
-def _segments(pens: Sequence[_Leg]) -> list[_Leg]:
-    """At least three pens whose first and third ranges overlap, taken as one directed move."""
-    segments: list[_Leg] = []
-    i = 0
-    while i + 2 < len(pens):
-        first, third = pens[i], pens[i + 2]
-        if min(first.high, third.high) > max(first.low, third.low):
-            window = pens[i : i + 3]
-            segments.append(
-                _Leg(
-                    direction=first.direction,
-                    high=max(leg.high for leg in window),
-                    low=min(leg.low for leg in window),
-                    confirmed_at=window[-1].confirmed_at,
-                )
-            )
-            i += 3
-        else:
-            i += 1
-    return segments
-
-
-def _centres(segments: Sequence[_Leg]) -> list[tuple[float, float, int]]:
-    """(ZG, ZD, confirming index) for every three consecutive segments that overlap."""
-    out: list[tuple[float, float, int]] = []
-    for i in range(len(segments) - 2):
-        window = segments[i : i + 3]
-        zg = min(leg.high for leg in window)
-        zd = max(leg.low for leg in window)
-        if zg > zd:
-            out.append((zg, zd, window[-1].confirmed_at))
-    return out
 
 
 def _macd_area(close: pd.Series) -> pd.Series:
@@ -237,7 +136,6 @@ def _score_symbol(high: pd.Series, low: pd.Series, close: pd.Series, params: Cha
 
     merged: list[_Merged] = []
     direction = 1
-    fractals: list[tuple[int, int, float, int]] = []
     anchor: tuple[int, int, float, int] | None = None
     pens: list[_Leg] = []
     segment_start = 0
@@ -250,7 +148,7 @@ def _score_symbol(high: pd.Series, low: pd.Series, close: pd.Series, params: Cha
     for i in range(n):
         high_i, low_i = float(highs[i]), float(lows[i])
         if not merged:
-            merged.append(_Merged(high_i, low_i, i))
+            merged.append(_Merged(high_i, low_i))
         else:
             last = merged[-1]
             contains = high_i >= last.high and low_i <= last.low
@@ -260,21 +158,19 @@ def _score_symbol(high: pd.Series, low: pd.Series, close: pd.Series, params: Cha
                     last.high, last.low = max(high_i, last.high), max(low_i, last.low)
                 else:
                     last.high, last.low = min(high_i, last.high), min(low_i, last.low)
-                last.index = i
             else:
                 direction = 1 if high_i > last.high else -1
-                merged.append(_Merged(high_i, low_i, i))
+                merged.append(_Merged(high_i, low_i))
                 # A fractal at the bar BEFORE the one just appended is now decidable, and this is the
                 # bar that decides it (§7: stamped with the confirming bar, never the forming one).
                 if len(merged) >= 3:
                     left, here, right = merged[-3], merged[-2], merged[-1]
                     found: tuple[int, int, float, int] | None = None
                     if here.high > left.high and here.high > right.high:
-                        found = (1, len(merged) - 2, here.high, right.index)
+                        found = (1, len(merged) - 2, here.high, i)
                     elif here.low < left.low and here.low < right.low:
-                        found = (-1, len(merged) - 2, here.low, right.index)
+                        found = (-1, len(merged) - 2, here.low, i)
                     if found is not None:
-                        fractals.append(found)
                         anchor, pen = _extend_pen(anchor, found, params.min_bars)
                         if pen is not None:
                             pens.append(pen)
@@ -323,7 +219,7 @@ def _score_symbol(high: pd.Series, low: pd.Series, close: pd.Series, params: Cha
 def _extend_pen(
     anchor: tuple[int, int, float, int] | None, candidate: tuple[int, int, float, int], min_bars: int
 ) -> tuple[tuple[int, int, float, int] | None, _Leg | None]:
-    """The pen rule of `_pens`, one fractal at a time."""
+    """Extend the current pen by one confirmed fractal."""
     if anchor is None:
         return candidate, None
     kind, position, price, confirm = candidate
@@ -344,7 +240,7 @@ def _extend_pen(
 
 
 def _extend_segment(pens: Sequence[_Leg], start: int) -> tuple[int, _Leg | None]:
-    """The segment rule of `_segments`, advanced by whatever the new pen made possible."""
+    """Find the next three-pen segment whose first and third ranges overlap."""
     while start + 2 < len(pens):
         first, third = pens[start], pens[start + 2]
         if min(first.high, third.high) > max(first.low, third.low):

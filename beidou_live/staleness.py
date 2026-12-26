@@ -31,12 +31,6 @@ now written down as data with a test behind it, rather than as prose that has al
 the same comment still said `stale_carry_bars` was "not yet in `construction_fingerprint`" after v6
 put it there.
 
-**What the divergence costs today: nothing, and that is measured, not assumed.**  Over the 322 live
-cycles on record, `inputs.dropped` is non-empty in 0 of them and `dropped_inputs` names a symbol in 0
-of them.  The five PIT members of the 1h archive that carry internal gaps (1,005 symbol-bars) are none
-of them in the pinned live universe, which is why the research side binds and the live side never has.
-The divergence is latent, not active - which is the reason to price the flip rather than ship it.
-
 **One correction to this table, 2026-09-17.**  `skip the whole cycle` was listed as binding on both
 sides.  It does not and never has: `_replay_book_guards` carries no staleness branch, and D-036's
 shared definition is `BookGuardParams`, which holds the caps and the daily-loss pause and not this.
@@ -50,12 +44,6 @@ as long as nothing read it back.
 from __future__ import annotations
 
 from dataclasses import dataclass
-
-#: How many live cycles have been examined for the rule below, and how many of them it bound on.
-#: Update both together; a frequency without its denominator is the kind of number this repo keeps
-#: finding written down with nothing behind it.
-LIVE_CYCLES_EXAMINED = 322
-LIVE_CYCLES_WITH_DROPPED_INPUTS = 0
 
 
 @dataclass(frozen=True)

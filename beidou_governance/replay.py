@@ -33,13 +33,9 @@ RULE_VERSION = "rule_version"
 EVIDENCE_GAP = "evidence_gap"
 UNATTRIBUTED = "unattributed"
 
-# When each instrument started existing.  A rule cannot be applied to an artefact written before the
-# field it reads, and calling that a violation would make the replay's output meaningless.  Both dates
-# are measured, not remembered: the first `oos_selection` block and the first cycle carrying a
-# `construction` fingerprint.
+# Do not apply a rule to reports written before the field it reads existed.
 D028_SELECTION_BLOCK = "2026-09-04"
 KILLQ3_GATE_NAMED = "2026-09-06"
-D026_CONSTRUCTION_DIGEST = "2026-09-04T04:21:22+00:00"
 
 
 @dataclass(frozen=True)

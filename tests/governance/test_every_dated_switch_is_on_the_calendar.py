@@ -13,8 +13,7 @@ switch.  A date under a key named in neither list fails until somebody decides w
 decision is the whole point, and a guess here would be the calendar missing a switch by default.
 
 **It says what the reader will do.**  Each row's status is checked against the reader itself at a pinned
-clock: `reopen.evaluate`, `window_changes.evaluate`, `probe_status`, the single-window test's own
-condition, the bridge's startup gate.  A calendar that computed "past" by its own arithmetic could drift
+clock: `reopen.evaluate`, `window_changes.evaluate`, `probe_status` and `window_index`.  A calendar that computed "past" by its own arithmetic could drift
 from the reader it describes, and then it would be one more document to reconcile by hand.
 """
 
@@ -31,8 +30,8 @@ import yaml
 
 from beidou_governance import reopen, window_changes
 from beidou_governance.admission import window_index
-from beidou_governance.calendar import ADMISSION, FREEZE, LAUNCHER, REGISTRY, dated_switches
-from beidou_governance.policy import SINGLE_WINDOW_MINE_OPENING_ENDS, STANDING_MINE_ROUNDS, Policy
+from beidou_governance.calendar import ADMISSION, REGISTRY, dated_switches
+from beidou_governance.policy import Policy
 from beidou_live.composition import load_registry
 from beidou_live.probe import probe_status, probes_from_registry
 
@@ -254,59 +253,6 @@ def test_a_probe_without_a_review_period_is_reviewed_at_the_readers_default(tmp_
     (params,) = probes_from_registry(load_registry(registry))
     (row,) = dated_switches(repo=tmp_path, now=OCTOBER_6)
     assert (row.at - datetime(2026, 9, 3, tzinfo=UTC)).days == params.review_after_days == 90
-
-
-def _bridge_until() -> datetime:
-    """Read the way `tests/cli/test_the_bridge_expiry_survives_the_bash_launchd_runs.py` reads it."""
-    match = re.search(r'^BRIDGE_UNTIL="(\d{4}-\d{2}-\d{2})"', (ROOT / LAUNCHER).read_text(encoding="utf-8"), re.M)
-    assert match, "run_live.sh no longer sets BRIDGE_UNTIL"
-    return datetime.fromisoformat(match.group(1)).replace(tzinfo=UTC)
-
-
-@pytest.mark.parametrize(
-    ("problems", "status"), [(None, "pending"), ([], "inert"), (["tsmom: evidence verdict FAIL"], "pending")]
-)
-def test_the_bridge_is_inert_only_when_the_startup_gate_is_clean(problems: list[str] | None, status: str) -> None:
-    """Not when the registry's verdict reads WEAK_PASS: the flag waives the whole gate, dataset half included."""
-    asked: list[Path] = []
-
-    def gate(path: Path) -> list[str]:
-        asked.append(path)
-        return list(problems or [])
-
-    before = _bridge_until() - timedelta(days=1)
-    (row,) = [
-        r
-        for r in dated_switches(repo=ROOT, now=before, gate=None if problems is None else gate)
-        if r.source.startswith(LAUNCHER)
-    ]
-    assert (row.at, row.status) == (_bridge_until(), status)
-    assert asked == ([] if problems is None else [ROOT / REGISTRY])
-    (after,) = [r for r in dated_switches(repo=ROOT, now=_bridge_until(), gate=gate) if r.source.startswith(LAUNCHER)]
-    assert after.status == "past" and len(asked) == (0 if problems is None else 1), "a past bridge asks nothing"
-
-
-def test_the_gate_is_not_asked_about_a_bridge_past_the_horizon() -> None:
-    def gate(_path: Path) -> list[str]:
-        raise AssertionError("asked about a date the caller will not print")
-
-    now = _bridge_until() - timedelta(days=30)
-    rows = dated_switches(repo=ROOT, now=now, gate=gate, until=now + timedelta(days=7))
-    assert not [row for row in rows if row.source.startswith(LAUNCHER)]
-
-
-@pytest.mark.parametrize("now", CLOCKS)
-def test_the_single_window_and_the_freeze_rows_answer_their_tests_own_conditions(now: datetime) -> None:
-    rows = {row.source.split(":")[0]: row for row in dated_switches(repo=ROOT, now=now)}
-    opening = rows["beidou_governance/policy.py"]
-    assert opening.at == datetime.fromisoformat(SINGLE_WINDOW_MINE_OPENING_ENDS)
-    if now >= opening.at:
-        assert opening.status == "past"
-    else:
-        # The test returns early before the date and asserts this equality from it on.
-        assert (opening.status == "inert") is (Policy().max_mine_rounds_per_window == STANDING_MINE_ROUNDS)
-    freeze = rows[FREEZE]
-    assert (freeze.status == "past") is (now >= freeze.at)
 
 
 @pytest.mark.parametrize("now", CLOCKS)

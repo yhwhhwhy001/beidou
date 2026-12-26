@@ -12,7 +12,6 @@ from __future__ import annotations
 import json
 import re
 import shutil
-from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -21,7 +20,7 @@ import yaml
 from click.testing import CliRunner
 
 from beidou_cli import governance_cmd, main
-from beidou_governance.calendar import FREEZE, LAUNCHER, SOURCES, dated_switches
+from beidou_governance.calendar import SOURCES, dated_switches
 from beidou_governance.reopen import LIST, MET, NOT_MET, evaluate, load
 from beidou_live.report_governance import dated_switch_block
 from beidou_live.reports import daily_markdown, daily_payload
@@ -58,13 +57,6 @@ def _add_a_condition(checkout: Path, check: str = "date_after", date: str = "'20
     added = ADDED.format(check=check, date=date)
     listing.write_text(text + ("" if text.endswith("\n") else "\n") + added, encoding="utf-8")
     return len(listing.read_text(encoding="utf-8").splitlines())
-
-
-def _set_bridge(checkout: Path, day: str) -> int:
-    launcher = checkout / LAUNCHER
-    text = re.sub(r'^BRIDGE_UNTIL="[^"]*"', f'BRIDGE_UNTIL="{day}"', launcher.read_text(encoding="utf-8"), flags=re.M)
-    launcher.write_text(text, encoding="utf-8")
-    return next(n for n, line in enumerate(text.splitlines(), 1) if line.startswith("BRIDGE_UNTIL="))
 
 
 def test_a_date_after_written_into_the_list_is_on_the_calendar(tmp_path: Path) -> None:
@@ -132,12 +124,11 @@ def test_each_row_moves_with_the_date_on_its_line(tmp_path: Path, source: str) -
 
 def test_a_switch_deleted_from_its_file_leaves_the_calendar(tmp_path: Path) -> None:
     checkout = _copy(tmp_path)
-    (checkout / FREEZE).unlink()
-    launcher = checkout / LAUNCHER
-    launcher.write_text(re.sub(r"^BRIDGE_UNTIL=.*$", "", launcher.read_text(encoding="utf-8"), flags=re.M), "utf-8")
-    left = {row.source.split(":")[0] for row in dated_switches(repo=checkout, now=NOW)}
-    assert FREEZE not in left and LAUNCHER not in left
-    assert {row.source.split(":")[0] for row in dated_switches(repo=ROOT, now=NOW)} >= {FREEZE, LAUNCHER}
+    line = _add_a_condition(checkout)
+    source = f"{LIST}:{line}"
+    assert source in {r.source for r in dated_switches(repo=checkout, now=NOW)}
+    (checkout / LIST).unlink()
+    assert not any(r.source.startswith(LIST) for r in dated_switches(repo=checkout, now=NOW))
 
 
 def test_the_daily_report_carries_a_flip_on_the_seven_reports_before_it(
@@ -151,18 +142,6 @@ def test_the_daily_report_carries_a_flip_on_the_seven_reports_before_it(
     assert carried == ["2026-10-25", "2026-10-31"]
 
 
-@pytest.mark.parametrize(("gate", "status"), [(None, "pending"), (lambda _path: [], "inert")])
-def test_the_daily_bridge_row_is_the_gates_answer(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gate: Callable[[Path], list[str]] | None, status: str
-) -> None:
-    monkeypatch.chdir(_copy(tmp_path))
-    line = _set_bridge(Path("."), "2026-11-01")
-    payload = daily_payload(StateStore(tmp_path / "live"), "2026-10-29", data_root=tmp_path / "no-archive", gate=gate)
-    (row,) = [row for row in payload["dated_switches"]["flips"] if row["source"] == f"{LAUNCHER}:{line}"]
-    assert row["status"] == status
-    assert f"2026-11-01T00:00Z {status} · {LAUNCHER}:{line}" in daily_markdown(payload)
-
-
 def test_a_week_with_nothing_in_it_says_so(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.chdir(tmp_path)  # a checkout holding no switch at all
     payload = daily_payload(StateStore(tmp_path / "live"), "2026-10-06", data_root=tmp_path / "no-archive")
@@ -170,23 +149,13 @@ def test_a_week_with_nothing_in_it_says_so(tmp_path: Path, monkeypatch: pytest.M
     assert "## 未来 7 天日期翻转\n\n无\n" in daily_markdown(payload)
 
 
-def test_governance_calendar_asks_the_real_startup_gate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The shipped profile over an empty data root: the dataset half blocks, so the bridge still bites."""
-    checkout = _copy(tmp_path / "checkout")
-    line = _set_bridge(checkout, (datetime.now(UTC) + timedelta(days=10)).date().isoformat())
-    monkeypatch.chdir(ROOT)  # the registry cites its evidence by paths relative to the checkout it runs from
-    arguments = ["--root", str(checkout), "--days", "30", "--data-root", str(tmp_path / "no-archive")]
-    result = CliRunner().invoke(governance_cmd.calendar_cmd, arguments)
-    assert result.exit_code == 0, result.output
-    (bridge,) = [text for text in result.output.splitlines() if f"| {LAUNCHER}:{line} |" in text]
-    assert bridge.endswith("| pending") and "startup gate 今天挡" in bridge
-    assert "只读：本命令不动任何开关" in result.output
-
-
-def test_governance_calendar_lists_the_horizon_it_is_given(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_governance_calendar_lists_the_horizon_it_is_given(tmp_path: Path) -> None:
     checkout = _copy(tmp_path)
-    line = _set_bridge(checkout, (datetime.now(UTC) + timedelta(days=10)).date().isoformat())
-    monkeypatch.setattr(governance_cmd, "_gate", lambda _profile, _data_root: lambda _path: [])
+    day = (datetime.now(UTC) + timedelta(days=10)).date()
+    line = _add_a_condition(checkout, date=f"'{day.isoformat()}'")
+    result = CliRunner().invoke(governance_cmd.calendar_cmd, ["--root", str(checkout)])
+    assert result.exit_code == 0 and "只读：本命令不动任何开关" in result.output
+    assert f"| {LIST}:{line} |" in result.output
 
     def rows(days: int) -> list[dict[str, str]]:
         result = CliRunner().invoke(
@@ -194,14 +163,13 @@ def test_governance_calendar_lists_the_horizon_it_is_given(tmp_path: Path, monke
         )
         assert result.exit_code == 0, result.output
         payload: list[dict[str, str]] = json.loads(result.output)
-        return [row for row in payload if row["source"] == f"{LAUNCHER}:{line}"]
+        return [row for row in payload if row["source"] == f"{LIST}:{line}"]
 
-    assert [row["status"] for row in rows(30)] == ["inert"]
+    assert [row["status"] for row in rows(30)] == ["pending"]
     assert rows(5) == []
 
 
-def test_report_daily_hands_the_startup_gate_to_the_week(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Wired, the bridge row carries the gate's answer.  Unwired it would say the gate was never asked."""
+def test_report_daily_lists_upcoming_reopen_conditions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     profile = load_yaml(ROOT / "config/live.demo.yaml")
     profile["paths"] = {"state_dir": str(tmp_path / "live"), "reports_dir": str(tmp_path / "reports")}
     profile["alerts"] = {}  # a test never pages
@@ -209,7 +177,7 @@ def test_report_daily_hands_the_startup_gate_to_the_week(tmp_path: Path, monkeyp
     profile["registry"] = str(ROOT / "config/alpha_registry.yaml")
     (tmp_path / "profile.yaml").write_text(yaml.safe_dump(profile), encoding="utf-8")
     checkout = _copy(tmp_path / "checkout")
-    _set_bridge(checkout, "2026-10-09")
+    line = _add_a_condition(checkout, date="2026-10-09")
     monkeypatch.chdir(checkout)
     command = ["report", "daily", "--profile", str(tmp_path / "profile.yaml"), "--date", "2026-10-06"]
     result = CliRunner().invoke(
@@ -217,5 +185,6 @@ def test_report_daily_hands_the_startup_gate_to_the_week(tmp_path: Path, monkeyp
     )
     assert result.exit_code == 0, result.output
     payload = json.loads((tmp_path / "out" / "2026-10-06.json").read_text(encoding="utf-8"))
-    (bridge,) = [row for row in payload["dated_switches"]["flips"] if row["source"].startswith(LAUNCHER)]
-    assert bridge["status"] == "pending" and "startup gate 今天挡" in bridge["consequence"], bridge
+    (row,) = [r for r in payload["dated_switches"]["flips"] if r["source"] == f"{LIST}:{line}"]
+    assert row["status"] == "pending" and "calendar-reads-its-dates" in row["consequence"]
+    assert f"2026-10-09T00:00Z pending · {LIST}:{line}" in daily_markdown(payload)

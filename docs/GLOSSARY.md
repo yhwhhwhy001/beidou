@@ -40,7 +40,7 @@
 | bar sanity | 数值合理性检查、价格合理性检查 | `beidou_live/bar_sanity.py`、`cycles.jsonl` 的 `bar_sanity` |
 | frozen bar | 冻结 bar（与「构造冻结」撞词）、死 bar | `bar_sanity` 的 `frozen` |
 | probe | 探针、探针书 | `probe`、`PROBE_VERDICT`、`max_concurrent_probes`（2026-09-25 起） |
-| bridge（D-041 bridge） | 桥 | `deploy/run_live.sh` 的 `BRIDGE_UNTIL`（2026-09-25 起） |
+| bridge（D-041 bridge） | 桥 | Demo 启动的临时证据豁免，2026-10-13 到期，已移除 |
 | exemption（`tests/shipped_evidence.py` 那一条） | 豁免（指这条机制时） | `EXEMPTED`、`EXEMPT_UNTIL`（2026-09-25 起；2026-09-27 随切换删除，只在历史记录里出现） |
 | dated switch | 日期开关（执行手册 2026-09-28 §3.6 的写法，旧文不改） | `beidou_governance/calendar.py` 的 `DatedSwitch`、`dated_switches`；三种状态照写 `pending`、`inert`、`past`（2026-09-28 起） |
 | confirmed gap | 已确认缺口、真缺口 | `confirmed_gaps.json`、`beidou_data/repair.py`（2026-09-25 起） |

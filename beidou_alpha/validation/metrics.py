@@ -281,15 +281,6 @@ def time_series_ic(scores: pd.Series, forward_returns: pd.Series, method: CorrMe
     return correlation(aligned.iloc[:, 0].to_numpy(dtype=float), aligned.iloc[:, 1].to_numpy(dtype=float), method)
 
 
-def icir(ic_series: pd.Series) -> dict[str, float | None]:
-    values = ic_series.dropna()
-    if len(values) < 2:
-        return {"ic_mean": None, "ic_std": None, "icir": None, "n": len(values)}
-    mean = float(values.mean())
-    std = float(values.std(ddof=1))
-    return {"ic_mean": mean, "ic_std": std, "icir": mean / std if std > 0 else None, "n": len(values)}
-
-
 def sign_bucketed_ic(
     scores: pd.DataFrame,
     forward: pd.DataFrame,

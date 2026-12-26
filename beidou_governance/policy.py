@@ -144,11 +144,8 @@ question really is "best of how many", and that number really is 514.
 """
 
 
-#: The standing number of mine rounds per window, and when 0.3.1's one-window opening was due to close.
-#: 4 from 0.3.0; 5 from 2026-09-25, when the operator made the opened round standing (no version change;
-#: see POLICY_VERSION).
+#: The fifth mining round became permanent on 2026-09-25 (see POLICY_VERSION).
 STANDING_MINE_ROUNDS = 5
-SINGLE_WINDOW_MINE_OPENING_ENDS = "2026-10-03T00:00:00+00:00"
 
 
 @dataclass(frozen=True)
@@ -171,16 +168,8 @@ class Policy:
     # is no longer charged here (0.2.0).  Opened 170 -> 1700 by operator ruling (0.3.0); the reason
     # it is a rate limit rather than the integrity control is written at POLICY_VERSION.
     max_ledger_rows_per_window: int = 1_700
-    # ...and the mine rounds themselves, counted as events: enumerating the whole space and taking
-    # the top k by marginal is ONE choice, however wide the space was.  One per window until 0.3.0,
-    # four after it - roughly weekly inside a monthly window.  R2 still refuses a space that has not
-    # changed, so four rounds cannot become the same round four times.
-    #
-    # 5 was opened for the window ending `SINGLE_WINDOW_MINE_OPENING_ENDS` only (0.3.1), with a test that
-    # fails from that date until the number and `STANDING_MINE_ROUNDS` agree - because "just this once"
-    # without an executing check is a promise.  On 2026-09-25 the operator made it standing, so
-    # they agree by `STANDING_MINE_ROUNDS` moving to 5, not by this going back to 4.
-    max_mine_rounds_per_window: int = 5
+    # Enumerating the whole search space and selecting the top candidates counts as one round.
+    max_mine_rounds_per_window: int = STANDING_MINE_ROUNDS
 
     # R2: `research mine` runs only when the search space changed.  Re-running the same space and
     # keeping the rows charges the family twice for one hypothesis (the 2026-09-08 incident).

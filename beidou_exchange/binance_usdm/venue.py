@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import logging
 import math
 import time
 from collections.abc import Sequence
@@ -14,8 +13,6 @@ from beidou_exchange.binance_usdm.rest_client import BinanceRestClient
 from beidou_exchange.rules import format_decimal
 from beidou_shared.binance_rules import parse_exchange_info
 from beidou_shared.types import AccountState, InstrumentRules, OrderAck, OrderRequest, Position, Side, VenueError
-
-logger = logging.getLogger(__name__)
 
 RULES_TTL_SECONDS = 3600.0
 ORDER_NOT_FOUND = -2013
