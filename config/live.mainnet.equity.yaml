@@ -1,0 +1,100 @@
+profile: mainnet
+venue:
+  trust_env: false
+  rest_url: https://fapi.binance.com
+  api_key_env: BEIDOU_MAINNET_API_KEY
+  api_secret_env: BEIDOU_MAINNET_API_SECRET
+  recv_window_ms: 10000
+  multi_assets_margin: false
+market_data:
+  trust_env: false
+  rest_url: https://fapi.binance.com
+  interval: 1h
+  history_bars: 400
+universe: config/universe.yaml
+registry: config/alpha_registry.mainnet.equity.yaml
+costs: config/costs.yaml
+portfolio:
+  leverage: by_vol
+  leverage_sigma_ref: 0.9
+  leverage_tiers:
+  - 1
+  - 2
+  - 3
+  - 4
+  - 5
+  - 6
+  - 8
+  - 10
+  - 12
+  - 15
+  leverage_hysteresis: 24
+  margin_cap: 0.4
+  max_leverage: 5
+  margin_buffer: 0.1
+  max_participation: 0.02
+  vol_target: 0.5
+  max_gross: 2.0
+  max_gross_denominator: usdt_equity
+  max_weight: 0.15
+  no_trade_band: 0.005
+  no_trade_rel_band: 0.4
+  exempt_crossings: true
+  flat_inside_band: true
+  band_entry_multiple: 2.0
+  min_history_bars: 720
+  leverage_daily_changes: 10
+pool:
+  refresh: daily
+  candidates: all
+  liquidity_window: 24
+  quarantine_after: 3
+exits:
+  stop_loss: 6.0
+  trailing_stop: 2.0
+  take_profit: 6.0
+  cooldown_bars: 24
+  vol_halflife: 48
+  trailing_activate: 3.0
+drawdown_throttle:
+  enabled: false
+  start: 0.05
+  stop: 0.2
+  floor: 0.25
+risk_budget:
+  deescalate_at: 0.49
+  rollback_at: 0.7
+  deescalate_to: 0.375
+  rollback_to: 0.25
+  vol_band:
+  - 0.4333333333
+  - 0.6333333333
+  vol_window_days: 30
+  min_vol_bars: 240
+  model_slippage_bps: 2.0
+  slippage_multiple: 2.0
+  slippage_window_days: 30
+  min_slippage_fills: 30
+  max_late_cycle_share: 0.05
+  max_missed_rebalances: 0
+  min_liq_distance: 10.0
+  guard_window_days: 90
+  usdt_baseline: null
+guards:
+  daily_loss_pause: -0.1
+  stale_bars_max: 2
+  max_bar_alignment_seconds: 60
+  kill_switch_path: .beidou/live-mainnet/KILL_SWITCH
+paths:
+  state_dir: .beidou/live-mainnet
+  reports_dir: .beidou/reports-mainnet
+alerts:
+  webhook_url: ${BEIDOU_ALERTS_WEBHOOK_URL:-}
+  webhook_url_2: ${BEIDOU_ALERTS_WEBHOOK_URL_2:-}
+resident:
+  selection: daily
+  risk: equity
+native_protection:
+  units: '6'
+  distance_cap: '0.20'
+  on_reject: reduce_known_gap

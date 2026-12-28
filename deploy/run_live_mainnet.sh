@@ -18,7 +18,13 @@ if [ -f "$SUPPORT/env.sh" ]; then
 elif [ -f "$HOME/.zshrc" ]; then
   eval "$(grep -E '^export BEIDOU_[A-Z0-9_]+=' "$HOME/.zshrc" || true)"
 fi
-for name in BEIDOU_MAINNET_API_KEY BEIDOU_MAINNET_API_SECRET BEIDOU_MAINNET_MAX_EQUITY_USDT; do
+PROFILE=config/live.mainnet.yaml
+capital_var=BEIDOU_MAINNET_MAX_EQUITY_USDT
+if [ "${1:-}" = "--protected-resident" ] && [ -n "${BEIDOU_MAINNET_RESIDENT_PRINCIPAL_USDT:-}" ]; then
+  PROFILE=config/live.mainnet.equity.yaml
+  capital_var=BEIDOU_MAINNET_RESIDENT_PRINCIPAL_USDT
+fi
+for name in BEIDOU_MAINNET_API_KEY BEIDOU_MAINNET_API_SECRET "$capital_var"; do
   if [ -z "${!name:-}" ]; then
     echo "run_live_mainnet.sh: ${name} is not in the environment" >&2
     exit 78   # EX_CONFIG
@@ -30,6 +36,15 @@ cd "$REPO"
 if [ ! -f governance/MAINNET_ENABLED ]; then
   echo "run_live_mainnet.sh: governance/MAINNET_ENABLED is absent - mainnet is not released" >&2
   exit 78
+fi
+# The personal agent waits for the next closed bar. Do not pass the old immediate or cycle flags.
+if [ "${1:-}" = "--protected-resident" ]; then
+  if [ "$#" -ne 1 ]; then
+    echo "run_live_mainnet.sh: protected resident does not accept overrides" >&2
+    exit 78
+  fi
+  exec "$REPO/.venv/bin/beidou" live run --profile "$PROFILE" \
+    --armed --mainnet --protected-resident --stop-on-consumed-approval
 fi
 # No D-041 bridge: mainnet starts only on evidence that clears its own gate.  `--mainnet` is the guard's second
 # condition; `--armed` is what makes a real-order run explicit (DL-L1), as in run_live.sh.

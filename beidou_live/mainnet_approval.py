@@ -25,7 +25,7 @@ def approval_fingerprint(
     universe: Iterable[str],
     api_key: str,
     limits: MainnetLimits,
-    equity_cap: float,
+    equity_cap: float | None,
     mode: str,
     cycles: int | None,
 ) -> str:

@@ -18,6 +18,7 @@ from beidou_alpha.portfolio import PortfolioParams
 from beidou_alpha.registry import Registry, evidence_problems
 from beidou_alpha.signals import get_signal
 from beidou_data.live_feed import PublicMarketData
+from beidou_data.mainnet_pool import MainnetPool, cold_start
 from beidou_data.manifest import ManifestCheck, build_manifest, manifest_check
 from beidou_data.pool import LivePool
 from beidou_data.universe import UniverseConfig
@@ -134,6 +135,18 @@ def load_profile(path: str | Path) -> dict[str, Any]:
     return load_yaml(path)
 
 
+def independent_market(profile: Mapping[str, Any]) -> bool:
+    if profile.get("resident") != {"risk": "equity", "selection": "daily"}:
+        return False
+    if (
+        (profile.get("pool") or {}).get("candidates") != "all"
+        or (profile.get("venue") or {}).get("rest_url") != "https://fapi.binance.com"
+        or (profile.get("market_data") or {}).get("rest_url") != "https://fapi.binance.com"
+    ):
+        raise ValueError("resident equity must use the independent full mainnet market")
+    return True
+
+
 def resolve_universe(
     profile: dict[str, Any],
     override: Sequence[str] | None = None,
@@ -146,6 +159,10 @@ def resolve_universe(
     file is an observation.  Before 2026-09-09 the file was the decision, and that is what made a
     cited report stop describing the traded population every day at about 01:00Z.
     """
+    if independent_market(profile):
+        if override or (registry is not None and registry.universe):
+            raise ValueError("no manual or pinned symbols for the full mainnet market")
+        return cold_start(UniverseConfig.from_mapping(load_yaml(profile["universe"])))
     if override:
         return [symbol.upper() for symbol in override]
     if registry is not None and registry.universe:
@@ -184,10 +201,20 @@ def live_config(profile: dict[str, Any], universe: Sequence[str], registry: Regi
     daily_changes = portfolio.get("leverage_daily_changes", 0)
     if isinstance(daily_changes, bool) or not isinstance(daily_changes, int) or daily_changes < 0:
         raise ValueError("portfolio.leverage_daily_changes must be a nonnegative integer")
-    if daily_changes and leverage_mode == "by_vol":
+    if daily_changes and (leverage_mode == "by_vol" or "resident" in profile):
         venue_url = str((profile.get("venue") or {}).get("rest_url", "")).rstrip("/")
-        if profile.get("profile") != "demo" or venue_url != "https://demo-fapi.binance.com":
-            raise ValueError("portfolio.leverage_daily_changes is only supported on Binance Demo")
+        demo = profile.get("profile") == "demo" and venue_url == "https://demo-fapi.binance.com"
+        protected = (
+            profile.get("profile") == "mainnet"
+            and venue_url == "https://fapi.binance.com"
+            and bool(profile.get("resident"))
+            and bool(profile.get("native_protection"))
+            and leverage_mode == "by_vol"
+            and daily_changes == (10 if profile.get("resident") == {"selection": "daily", "risk": "equity"} else 5)
+            and portfolio.get("leverage_hysteresis") == 24
+        )
+        if not (demo or protected):
+            raise ValueError("portfolio.leverage_daily_changes requires Demo or the matching protected resident policy")
     denominator = str(portfolio.get("max_gross_denominator", "equity"))
     if denominator not in GROSS_DENOMINATORS:
         raise ValueError(f"portfolio.max_gross_denominator must be one of {GROSS_DENOMINATORS}, not {denominator!r}")
@@ -281,6 +308,8 @@ def build_pool(profile: dict[str, Any], market: PublicMarketData) -> LivePool | 
     if str(pool.get("refresh", "never")).lower() == "never":
         return None
     config = UniverseConfig.from_mapping(load_yaml(profile.get("universe", "config/universe.yaml")))
+    if independent_market(profile):
+        return MainnetPool(market.client, config)
     return LivePool(market.client, config, candidates=int(pool.get("candidates", 0)))
 
 

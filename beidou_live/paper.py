@@ -29,7 +29,9 @@ from beidou_shared.types import (
 )
 
 
-def paper_wallet_check(path: Path, attribution: Sequence[dict[str, Any]], watermark: int | None) -> str | None:
+def paper_wallet_check(
+    path: Path, attribution: Sequence[dict[str, Any]], watermark: int | None, *, funding_watermark: int | None = None
+) -> str | None:
     data = json.loads(path.read_bytes())
     if data.get("legacy_income_gap") or "income" not in data or watermark is None:
         return "Paper 历史损益缺失或水位未确认"
@@ -37,7 +39,19 @@ def paper_wallet_check(path: Path, attribution: Sequence[dict[str, Any]], waterm
     event_keys = {str(row["tranId"]) for row in income}
     if len(event_keys) != len(income):
         return "Paper 收入事件有重复标识"
-    pending = math.fsum(float(row["income"]) for row in income if int(row["time"]) > watermark)
+    # Funding settles on its own delayed window. Never treat already credited events as pending.
+    if funding_watermark is not None and not 0 <= funding_watermark <= watermark:
+        return "Paper 资金费水位与流水不一致"
+    pending_rows = [
+        row
+        for row in income
+        if int(row["time"])
+        > (funding_watermark if row.get("incomeType") == "FUNDING_FEE" and funding_watermark is not None else watermark)
+    ]
+    credited = [str(json.loads(key)[0]) for record in attribution for key in record.get("venue_income_ids", [])]
+    if len(credited) != len(set(credited)) or set(credited).intersection(str(row["tranId"]) for row in pending_rows):
+        return "Paper 归因流水重复或与待入账流水重叠"
+    pending = math.fsum(float(row["income"]) for row in pending_rows)
     ledger = math.fsum(
         float(row.get("total", 0.0)) + float((row.get("foreign") or {}).get("total", 0.0)) for row in attribution
     )

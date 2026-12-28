@@ -739,6 +739,31 @@ def _weighted(values: Sequence[float], sizes: Sequence[float]) -> dict[str, Any]
     }
 
 
+def _recovered_price(first: Mapping[str, Any], row: Mapping[str, Any]) -> float | None:
+    """Only repair a missing average from an explicit matching reconciliation, never a restart plan."""
+    if (
+        first.get("status") != "UNKNOWN"
+        or first.get("venue_status") != "FILLED"
+        or first.get("avg_price") not in (0, "0", "0.0", None)
+        or row.get("reconciled_after_interruption") is not True
+        or row.get("status") != "FILLED"
+        or row.get("venue_status") != "FILLED"
+        or first.get("side") not in ("BUY", "SELL")
+        or not first.get("symbol")
+        or not first.get("client_order_id")
+    ):
+        return None
+    fields = ("client_order_id", "side", "quantity", "executed_qty", "bar_open_ms", "decision_close", "reduce_only")
+    if any(first.get(k) is None or first[k] != row.get(k) for k in fields):
+        return None
+    try:
+        price = float(row.get("avg_price") or 0)
+        values = (price, float(first["executed_qty"]), float(first["decision_close"]))
+    except (ValueError, TypeError, OverflowError):
+        return None
+    return price if all(math.isfinite(v) and v > 0 for v in values) else None
+
+
 def one_row_per_order(trades: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
     """The trade log with each venue order once: the row written when it was placed.
 
@@ -754,15 +779,25 @@ def one_row_per_order(trades: Sequence[Mapping[str, Any]]) -> list[Mapping[str, 
     a repeat is always the same symbol.  A row without an `order_id` never got an ack, so nothing marks it
     as a repeat and it carries no fill: it is kept.
     """
-    seen: set[tuple[str, str]] = set()
+    # Preserve the incident, original side, decision and time. Reports can use the confirmed
+    # price without rewriting the ledger or erasing the first UNKNOWN in the incident history.
+    seen: dict[tuple[str, str], int] = {}
+    recovered: dict[int, set[float]] = {}
     kept: list[Mapping[str, Any]] = []
     for row in trades:
         if row.get("order_id") not in (None, ""):
             key = (str(row.get("symbol") or ""), str(row["order_id"]))
             if key in seen:
+                idx = seen[key]
+                price = _recovered_price(kept[idx], row)
+                if price is not None:
+                    recovered.setdefault(idx, set()).add(price)
                 continue
-            seen.add(key)
+            seen[key] = len(kept)
         kept.append(row)
+    for idx, prices in recovered.items():
+        if len(prices) == 1:
+            kept[idx] = {**kept[idx], "avg_price": next(iter(prices))}
     return kept
 
 

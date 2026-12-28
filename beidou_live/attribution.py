@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping
+from collections import defaultdict
+from collections.abc import Collection, Mapping, Sequence
+from decimal import Decimal, InvalidOperation
 from math import fsum, isfinite
 from typing import Any
 
@@ -253,3 +255,79 @@ def attribute(
             "reconciled": own_trade_ids is not None,
         },
     }
+
+
+def commission_receipts(
+    fills: Sequence[Mapping[str, Any]],
+    income: Sequence[Mapping[str, Any]],
+    own_ids: set[tuple[str, str]] | None,
+) -> list[dict[str, str]]:
+    """Attach evidence to the existing income record. Never book the commission a second time."""
+    if not own_ids:
+        return []
+    rows: dict[tuple[str, str], list[Mapping[str, Any]]] = defaultdict(list)
+    for row in income:
+        if row.get("incomeType") == "COMMISSION" and row.get("tradeId") is not None:
+            rows[str(row.get("symbol")), str(row["tradeId"])].append(row)
+    evidence = []
+    for fill in fills:
+        symbol, trade = str(fill.get("symbol") or ""), str(fill.get("id"))
+        if (symbol, trade) not in own_ids or not fill.get("orderId") or not symbol:
+            continue
+        item = {"symbol": symbol, "order_id": str(fill["orderId"]), "trade_id": trade, "side": str(fill.get("side"))}
+        evidence.append(item)
+        matches = rows.get((symbol, trade), [])
+        if len(matches) != 1 or fill.get("commissionAsset") != "USDT" or matches[0].get("asset") != "USDT":
+            continue
+        try:
+            qty, paid, booked = (
+                Decimal(str(v)) for v in (fill.get("qty"), fill.get("commission"), matches[0].get("income"))
+            )
+            if all(v.is_finite() for v in (qty, paid, booked)) and qty > 0 and paid == -booked:
+                item.update(qty=str(qty), fee_usdt=str(paid))
+        except InvalidOperation:
+            continue
+    return evidence
+
+
+def verified_order_fees(
+    records: Sequence[Mapping[str, Any]], trades: Sequence[Mapping[str, Any]]
+) -> dict[tuple[str, str], float | None]:
+    """USDT cost keyed by venue order. Partial, ambiguous or inconsistent evidence stays unknown."""
+    local = {(str(r.get("symbol")), str(r.get("order_id"))): r for r in trades if r.get("order_id")}
+    parts: dict[tuple[str, str], list[Mapping[str, Any]]] = defaultdict(list)
+    seen: set[tuple[str, str]] = set()
+    duplicates: set[tuple[str, str]] = set()
+    for record in records:
+        for part in record.get("order_fees", []):
+            sym = str(part["symbol"])
+            key = sym, str(part["trade_id"])
+            if key in seen:
+                duplicates.add(key)
+            seen.add(key)
+            parts[sym, str(part["order_id"])].append(part)
+    out: dict[tuple[str, str], float | None] = {}
+    for order, group in parts.items():
+        out[order] = None
+        first = local.get(order)
+        if (
+            not first
+            or first.get("side") not in ("BUY", "SELL")
+            or any((order[0], str(x["trade_id"])) in duplicates or x.get("side") != first["side"] for x in group)
+        ):
+            continue
+        try:
+            qty = Decimal(str(first.get("executed_qty")))
+            pieces = [Decimal(str(x["qty"])) for x in group]
+            paid = sum((Decimal(str(x["fee_usdt"])) for x in group), Decimal(0))
+            if (
+                qty.is_finite()
+                and all(v.is_finite() and v > 0 for v in pieces)
+                and sum(pieces) == qty
+                and paid.is_finite()
+                and isfinite(float(paid))
+            ):
+                out[order] = float(paid)
+        except (InvalidOperation, KeyError, OverflowError):
+            continue
+    return out

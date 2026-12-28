@@ -1,0 +1,53 @@
+# Offline candidate. Original probe acceptance covers the inherited signal only. No trading authorization.
+version: 1
+universe: []
+ensemble:
+  method: mean
+  turnover_penalty: 0.0
+strategies:
+- id: tsmom
+  enabled: true
+  weight: 1.0
+  params:
+    horizons:
+    - 168
+    - 336
+    - 720
+    horizon_weights:
+    - 0.2
+    - 0.3
+    - 0.5
+    return_scale: 0.2
+    slope_scale: 0.01
+    entry_threshold: 0.2
+    vol_window: 400
+    conviction_mode: sign
+    crowding_window: 72
+    crowding_cut: 0.7
+    crowding_penalty: 0.5
+  evidence:
+    report: reports/research/tsmom-validation-20261227T193413Z.json
+    sha256: 9ddee192c30506b371b135c69c9e312ff31d840295b2c180d6a47d97df1f00f6
+    verdict: WEAK_PASS
+  probe:
+    accepted_by: operator
+    accepted_on: '2026-10-19'
+    reason: grandfathered main book (KILL-AR-06), copied from config/alpha_registry.yaml
+      on 2026-10-19 for the mainnet calibration loop and re-measured at its own k
+      = 0.50.  The stop is the empirical 2.28% quantile of the book's own 30-day mark-to-market
+      P&L on the pit panel, and the gate reads that same caliber.
+    review_after_days: 60
+    stop:
+      window_days: 30
+      max_loss: 0.153
+      halts: false
+      measured_at:
+        population: pit
+        quantile_228: -0.1529507469
+        sigma_30d: 0.1096821982
+        windows: 48361
+        vol_target: 0.5
+        evidence_construction: d5b9ee0e33d8e14c
+        registry: 7fdf8af41651
+        commit: e1dbc370
+        measured: '2026-12-27T06:05:26+00:00'

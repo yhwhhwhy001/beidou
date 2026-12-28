@@ -172,3 +172,59 @@ def test_the_retired_config_key_is_refused_rather_than_silently_ignored() -> Non
 
     with pytest.raises(ValueError, match="max_slippage_bps"):
         RiskBudgetParams.from_mapping({"max_slippage_bps": 10.0})
+
+
+def _recoverable() -> tuple[dict, dict]:
+    first = _fill(decision_close=100, avg_price=0) | {
+        "status": "UNKNOWN",
+        "venue_status": "FILLED",
+        "symbol": "XUSDT",
+        "order_id": 1,
+        "client_order_id": "original",
+        "quantity": "1",
+        "error": "missing price",
+        "reduce_only": False,
+        "at": "original",
+    }
+    correction = first | {"status": "FILLED", "avg_price": 100.1, "at": "later", "reconciled_after_interruption": True}
+    return first, correction
+
+
+def test_matching_recovery_counts_once_and_preserves_incident_and_book() -> None:
+    from beidou_live.risk_budget import one_row_per_order
+
+    first, correction = _recoverable()
+    rows = [first, correction, correction]
+    assert one_row_per_order(rows) == [first | {"avg_price": 100.1}]
+    assert first["avg_price"] == 0
+    result = slippage_bps(rows, _params(), latest_ms=NOW, books_at={NOW: {}})
+    assert abs(result["value"] - 10) < 1e-6 and result["fills_all_books"] == 1
+    assert result["by_group"]["unattributed"]["fills"] == 1
+
+
+def test_recovery_does_not_replace_a_price_or_infer_one_from_a_replanned_order() -> None:
+    from beidou_live.risk_budget import one_row_per_order
+
+    first, correction = _recoverable()
+    for field, bad in (
+        ("side", "SELL"),
+        ("executed_qty", 2),
+        ("client_order_id", "different"),
+        ("decision_close", 99),
+        ("bar_open_ms", NOW),
+        ("reduce_only", True),
+        ("quantity", "2"),
+        ("venue_status", "NEW"),
+        ("status", "UNKNOWN"),
+        ("reconciled_after_interruption", False),
+        ("avg_price", "nan"),
+        ("avg_price", "inf"),
+        ("avg_price", -2),
+        ("avg_price", "bad"),
+    ):
+        assert one_row_per_order([first, correction | {field: bad}]) == [first]
+    assert one_row_per_order([first, correction, correction | {"avg_price": 101}]) == [first]
+    valid = first | {"avg_price": 100.2}
+    assert one_row_per_order([valid, correction]) == [valid]
+    other = correction | {"symbol": "YUSDT"}
+    assert one_row_per_order([first, other]) == [first, other]

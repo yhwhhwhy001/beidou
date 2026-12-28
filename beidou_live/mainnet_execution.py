@@ -16,6 +16,7 @@ from beidou_shared.types import InstrumentRules, OrderAck, Side
 
 PILOT_PRINCIPAL_ENV = "BEIDOU_MAINNET_PILOT_PRINCIPAL_USDT"
 PLANNED_GROSS_ENV = "BEIDOU_MAINNET_MAX_PLANNED_GROSS_USDT"
+ALLOCATION_ENV = "BEIDOU_MAINNET_BATCH_ALLOCATION"
 MAINNET_EQUITY_LIMIT = "MAINNET_EQUITY_LIMIT"
 
 
@@ -32,6 +33,44 @@ class MainnetLimits:
     leverage: int
     principal_usdt: Decimal
     planned_gross_usdt: Decimal | None = None
+    allocation: str = "proportional"
+    continuous_loss_usdt: Decimal | None = None
+
+    # Dollar amounts on an equity policy are the initial projection only. Refresh from
+    # the signed snapshot at planning, admission and readback, including after a restart.
+    equity_based: bool = False
+
+    @property
+    def continuous(self) -> bool:
+        return self.equity_based or self.continuous_loss_usdt is not None
+
+    @classmethod
+    def equity(cls, principal: Decimal) -> MainnetLimits:
+        if not principal.is_finite() or principal <= 0:
+            raise ValueError("resident needs a positive verified flat principal")
+        symbol = principal * Decimal(".15")
+        return cls(symbol, symbol, principal * 2, principal / 10, 15, principal, principal * 2, equity_based=True)
+
+    @classmethod
+    def equity_from_env(cls) -> MainnetLimits:
+        if any(k.startswith("BEIDOU_MAINNET_MAX_") or k in (ALLOCATION_ENV, PILOT_PRINCIPAL_ENV) for k in os.environ):
+            raise ValueError("equity resident refuses mixed pilot limits")
+        try:
+            return cls.equity(Decimal(os.environ.get("BEIDOU_MAINNET_RESIDENT_PRINCIPAL_USDT", "")))
+        except InvalidOperation as exc:
+            raise ValueError("missing or invalid verified flat principal") from exc
+
+    def at_snapshot(self, snapshot: Snapshot) -> MainnetLimits:
+        if not self.equity_based:
+            return self
+        usdt = snapshot.account.usdt_equity
+        if usdt is None or not all(math.isfinite(x) and x > 0 for x in (usdt, snapshot.equity)):
+            raise MainnetExecutionBlocked("missing or invalid USDT equity")
+        available = amount(min(usdt, snapshot.equity))
+        symbol = available * Decimal(".15")
+        return replace(
+            self, order_usdt=symbol, symbol_usdt=symbol, gross_usdt=2 * available, planned_gross_usdt=2 * available
+        )
 
     @classmethod
     def from_env(cls, *, paper_balance: float | None = None) -> MainnetLimits:
@@ -67,14 +106,30 @@ class MainnetLimits:
                 raise ValueError(f"{PLANNED_GROSS_ENV} must be positive and below the gross limit") from None
             if not planned.is_finite() or not 0 < planned < gross:
                 raise ValueError(f"{PLANNED_GROSS_ENV} must be positive and below the gross limit")
-        return cls(order, symbol, gross, daily_loss, int(leverage), principal, planned)
+        allocation = os.environ.get(ALLOCATION_ENV, "proportional")
+        if allocation not in {"proportional", "side_minimum"} or (planned is None and allocation != "proportional"):
+            raise ValueError(f"{ALLOCATION_ENV} requires proportional or a budgeted side_minimum pilot")
+        return cls(order, symbol, gross, daily_loss, int(leverage), principal, planned, allocation)
 
-    def check_pilot_budget(self, equity_cap: float) -> None:
+    @property
+    def leverage_ceiling(self) -> int:
+        # The CLI requires Paper, a supervised pilot or a separately approved protected resident.
+        if self.equity_based:
+            return 15
+        return 10 if self.planned_gross_usdt is not None else 5
+
+    def check_pilot_budget(self, equity_cap: float | None) -> None:
         """Check the operator's signed pilot ceilings before connecting the execution client."""
-        if not self.principal_usdt <= amount(equity_cap) <= Decimal(20000):
+        if self.equity_based:
+            if equity_cap is not None or self != self.equity(self.principal_usdt):
+                raise ValueError("invalid equity resident limits")
+            return
+        if equity_cap is None or not self.principal_usdt <= amount(equity_cap) <= Decimal(20000):
             raise ValueError("pilot principal must fit within the account equity limit of 20,000 USDT")
-        if self.symbol_usdt > 5000 or self.gross_usdt > 20000 or self.leverage > 5:
-            raise ValueError("pilot limits exceed the 5,000 USDT symbol, 20,000 USDT gross or 5x leverage ceiling")
+        if self.symbol_usdt > 5000 or self.gross_usdt > 20000:
+            raise ValueError("pilot limits exceed the 5,000 USDT symbol or 20,000 USDT gross ceiling")
+        if type(self.leverage) is not int or not 1 <= self.leverage <= self.leverage_ceiling:
+            raise ValueError(f"pilot leverage must be an integer from 1 to {self.leverage_ceiling}")
         if self.order_usdt > self.principal_usdt * Decimal("0.20"):
             raise ValueError("pilot order limit exceeds 20% of principal")
         if self.daily_loss_usdt > self.principal_usdt * Decimal("0.30"):
@@ -84,36 +139,35 @@ class MainnetLimits:
         return not math.isfinite(equity) or amount(equity) <= self.principal_usdt / 2
 
     def daily_loss_reached(self, equity: float, day_start_equity: float) -> bool:
+        if self.equity_based:
+            return amount(equity) <= amount(day_start_equity) * Decimal(".90")
         return amount(day_start_equity) - amount(equity) >= self.daily_loss_usdt
 
     def fill_exceeds_order_budget(self, ack: OrderAck) -> bool:
-        return ack.executed_qty > 0 and (
-            not math.isfinite(ack.avg_price)
-            or ack.avg_price <= 0
-            or ack.executed_qty * amount(ack.avg_price) > self.order_usdt
-        )
+        valid_price = math.isfinite(ack.avg_price) and ack.avg_price > 0
+        return ack.executed_qty > 0 and (not valid_price or ack.executed_qty * amount(ack.avg_price) > self.order_usdt)
 
     def refusal(
         self,
         order: PlannedOrder,
         snapshot: Snapshot,
         *,
-        equity_cap: float,
+        equity_cap: float | None,
         day_start_equity: float | None,
     ) -> str | None:
         if not snapshot.account.can_trade or snapshot.foreign_positions:
             return "MAINNET_ACCOUNT_OR_POSITION_MISMATCH"
-        if not math.isfinite(snapshot.equity) or not 0 < snapshot.equity <= equity_cap:
+        if not math.isfinite(snapshot.equity) or snapshot.equity <= 0:
             return MAINNET_EQUITY_LIMIT
-        if (
-            day_start_equity is None
-            or not math.isfinite(day_start_equity)
-            or day_start_equity <= 0
-            or self.daily_loss_reached(snapshot.equity, day_start_equity)
-        ):
+        if (equity_cap is None) != self.equity_based or (equity_cap is not None and not snapshot.equity <= equity_cap):
+            return MAINNET_EQUITY_LIMIT
+        if day_start_equity is None or not 0 < day_start_equity < math.inf:
+            return "MAINNET_DAILY_LOSS_LIMIT"
+        if self.daily_loss_reached(snapshot.equity, day_start_equity):
             return "MAINNET_DAILY_LOSS_LIMIT"
 
-        exposure, exposure_problem = self.checked_exposure(snapshot)
+        resolved = self.at_snapshot(snapshot)
+        exposure, exposure_problem = resolved.checked_exposure(snapshot)
         if exposure_problem:
             return exposure_problem
         price = snapshot.prices.get(order.symbol)
@@ -126,29 +180,37 @@ class MainnetLimits:
         held = snapshot.positions.get(order.symbol)
         old_qty = amount(held.qty) if held else Decimal(0)
         new_qty = old_qty + order.quantity * order.side.sign
-        if order.quantity * estimated_price > self.order_usdt:
+        if order.quantity * estimated_price > resolved.order_usdt:
             return "MAINNET_ORDER_LIMIT"
         projected = max(abs(old_qty), abs(new_qty)) * estimated_price
-        if projected > self.symbol_usdt:
+        if projected > resolved.symbol_usdt:
             return "MAINNET_SYMBOL_LIMIT"
         exposure[order.symbol] = projected
         projected_gross = sum(exposure.values())
-        if projected_gross > self.gross_usdt:
+        if projected_gross > resolved.gross_usdt:
             return "MAINNET_GROSS_LIMIT"
-        if self.planned_gross_usdt is not None and projected_gross > self.planned_gross_usdt:
+        if resolved.planned_gross_usdt is not None and projected_gross > resolved.planned_gross_usdt:
             return "MAINNET_PLANNED_GROSS_LIMIT"
         return None
 
     def checked_exposure(self, snapshot: Snapshot) -> tuple[dict[str, Decimal], str | None]:
+        resolved = self.at_snapshot(snapshot)
         exposure: dict[str, Decimal] = {}
         for symbol, position in snapshot.positions.items():
             price = snapshot.prices.get(symbol)
             if not price or not math.isfinite(price) or price <= 0 or not math.isfinite(position.qty):
                 return exposure, "MAINNET_EXPOSURE_UNREADABLE"
             exposure[symbol] = abs(amount(position.qty) * amount(price))
-            if exposure[symbol] > self.symbol_usdt:
-                return exposure, "MAINNET_SYMBOL_LIMIT"
-        return exposure, "MAINNET_GROSS_LIMIT" if sum(exposure.values()) > self.gross_usdt else None
+        # A drifting symbol must never mask a hard portfolio breach.
+        if sum(exposure.values()) > resolved.gross_usdt:
+            return exposure, "MAINNET_GROSS_LIMIT"
+        if any(size > resolved.symbol_usdt for size in exposure.values()):
+            return exposure, "MAINNET_SYMBOL_LIMIT"
+        return exposure, None
+
+    def correctable(self, problem: str | None) -> bool:
+        # Refuse increases, keep the close-all stop, allow the hourly correction and exits.
+        return self.equity_based and problem == "MAINNET_SYMBOL_LIMIT"
 
 
 def amount(value: float) -> Decimal:
@@ -176,6 +238,48 @@ def split_reductions(
     return reductions, increases
 
 
+_Leg = tuple[PlannedOrder, Decimal, Decimal, InstrumentRules]
+
+
+def _side_quantities(usable: Sequence[_Leg], snapshot: Snapshot, factor: Decimal) -> dict[str, Decimal]:
+    """Drop the smallest infeasible request and rescale only its side, never above the original quantity."""
+    quantities: dict[str, Decimal] = {}
+    for side in (Side.BUY, Side.SELL):
+        legs = [leg for leg in usable if leg[0].side == side]
+        envelope = sum((qty * price for _, qty, price, _ in legs), Decimal(0)) * factor
+        while legs and envelope > 0:
+            total = sum((qty * price for _, qty, price, _ in legs), Decimal(0))
+            scale = min(Decimal(1), envelope / total)
+            proposed: dict[str, Decimal] = {}
+            failed: list[tuple[Decimal, str]] = []
+            for order, maximum, price, rule in legs:
+                qty = quantize_qty(maximum * scale, rule)
+                low = min(order.price, snapshot.prices[order.symbol])
+                if qty <= 0 or not meets_min_notional(qty, low, rule):
+                    failed.append((maximum * price, order.symbol))
+                else:
+                    proposed[order.symbol] = qty
+            if not failed:
+                quantities.update(proposed)
+                break
+            _, drop = min(failed)
+            legs = [leg for leg in legs if leg[0].symbol != drop]
+    return quantities
+
+
+def entry_directions_match(targets: object, planned: Sequence[PlannedOrder]) -> bool:
+    """For a flat start compare final executable sides to the original decision, including lost legs."""
+    if not isinstance(targets, Mapping) or not targets:
+        return False
+    if not all(
+        isinstance(weight, int | float) and not isinstance(weight, bool) and math.isfinite(weight)
+        for weight in targets.values()
+    ):
+        return False
+    expected = {Side.for_delta(weight) for weight in targets.values() if weight}
+    return expected == {o.side for o in planned} and all(targets.get(o.symbol, 0) * o.side.sign > 0 for o in planned)
+
+
 def budget_risk_increases(
     orders: Sequence[PlannedOrder],
     snapshot: Snapshot,
@@ -183,13 +287,16 @@ def budget_risk_increases(
     rules: Mapping[str, InstrumentRules],
 ) -> tuple[list[PlannedOrder], list[dict[str, str]], dict[str, float | str | None]]:
     """Budget from confirmed positions. Round down and never credit an unfilled reduction."""
+    limits = limits.at_snapshot(snapshot)
     ceiling = limits.planned_gross_usdt
     assert ceiling is not None
     exposures, problem = limits.checked_exposure(snapshot)
+    if len({order.symbol for order in orders}) != len(orders):
+        problem = "BATCH_DUPLICATE_SYMBOL"
     if snapshot.foreign_positions or snapshot.open_orders or not snapshot.account.can_trade:
         problem = "MAINNET_ACCOUNT_OR_POSITION_MISMATCH"
     standing = sum(exposures.values(), Decimal(0))
-    usable: list[tuple[PlannedOrder, Decimal, Decimal, InstrumentRules]] = []
+    usable: list[_Leg] = []
     skipped: list[dict[str, str]] = []
     for order in orders:
         current = snapshot.positions.get(order.symbol)
@@ -219,11 +326,13 @@ def budget_risk_increases(
     requested = sum((maximum * price for _, maximum, price, _ in usable), Decimal(0))
     remaining = max(Decimal(0), ceiling - standing)
     factor = min(Decimal(1), remaining / requested) if requested else Decimal(0)
+    selected = _side_quantities(usable, snapshot, factor) if limits.allocation == "side_minimum" else None
     planned: list[PlannedOrder] = []
     added = Decimal(0)
     for order, maximum, price, rule in usable:
         available = max(Decimal(0), remaining - added)
-        quantity = quantize_qty(min(maximum * factor, available / price), rule)
+        share = maximum * factor if selected is None else selected.get(order.symbol, Decimal(0))
+        quantity = quantize_qty(min(share, maximum, available / price), rule)
         minimum_price = min(order.price, snapshot.prices[order.symbol])
         if quantity <= 0 or not meets_min_notional(quantity, minimum_price, rule):
             skipped.append({"symbol": order.symbol, "reason": "BATCH_BUDGET_BELOW_MINIMUM"})
@@ -239,6 +348,7 @@ def budget_risk_increases(
             "planned_add_usdt": float(added),
             "projected_gross_usdt": float(standing + added) if problem is None else None,
             "scale": float(factor),
+            "allocation": limits.allocation,
             "blocking_reason": problem,
         },
     )

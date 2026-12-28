@@ -18,6 +18,7 @@ import os
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -36,7 +37,15 @@ from beidou_governance.policy import Policy, policy_digest, venue_drawdown_ladde
 from beidou_live import deadman, soak
 from beidou_live.account_shape import margin_mode_problems
 from beidou_live.alerts import WebhookAlerts
-from beidou_live.attribution import attribute, external_flows, strategy_shares, summarize_income, usdt_day_flow
+from beidou_live.attribution import (
+    INCOME_TYPES,
+    attribute,
+    commission_receipts,
+    external_flows,
+    strategy_shares,
+    summarize_income,
+    usdt_day_flow,
+)
 from beidou_live.construction import CONSTRUCTION_PAYLOAD_VERSION
 from beidou_live.demo_recovery import DemoOrders, DemoReconciliationRequired, matches_ack
 from beidou_live.execution import ExecutionReport, execute_order, execution_status
@@ -53,9 +62,11 @@ from beidou_live.mainnet_execution import (
     MainnetOrderIntent,
     amount,
     budget_risk_increases,
+    entry_directions_match,
     split_reductions,
 )
 from beidou_live.mainnet_handoff import read_mainnet_handoff
+from beidou_live.paper import PaperVenue
 from beidou_live.ports import Clock, MarketData, SignalModel, UniverseProvider, UniverseUpdate, Venue
 from beidou_live.probe import ProbeParams, probe_status
 from beidou_live.rebalancer import PlannedOrder, RebalanceParams, flatten_orders, plan_rebalance
@@ -187,7 +198,13 @@ class AccountGate:
         return cap
 
 
-def account_gate_refusal(gate: AccountGate, state: LiveState, snapshot: Snapshot, *, cap: float) -> str | None:
+CONTINUOUS_PAPER_GATE = AccountGate("continuous.invalid", "BEIDOU_CONTINUOUS_PAPER_CAP")
+PAPER_DEMO_GATE = AccountGate("parity.invalid", "BEIDOU_PARITY_CAP")
+
+
+def account_gate_refusal(
+    gate: AccountGate, state: LiveState, snapshot: Snapshot, *, cap: float | None, resident_mock: bool = False
+) -> str | None:
     """Why this mainnet start must not proceed, or None.  Pure, so every branch is a unit test."""
     if state.cycles > 0 or state.venue_host is not None:
         if state.venue_host != gate.host:
@@ -205,7 +222,15 @@ def account_gate_refusal(gate: AccountGate, state: LiveState, snapshot: Snapshot
         if snapshot.open_orders:
             ids = sorted(order.client_order_id for order in snapshot.open_orders)
             return f"a first mainnet start needs no open orders; the account has {', '.join(ids)}"
-    if snapshot.equity > cap:
+    # Only the isolated simulator may resume above the cap, and only to manage prior risk.
+    if (
+        cap is not None
+        and snapshot.equity > cap
+        and not (
+            (gate == CONTINUOUS_PAPER_GATE or (resident_mock and state.continuous_budget_digest))
+            and state.venue_host == gate.host
+        )
+    ):
         return f"equity {snapshot.equity:,.2f} is above the {cap:,.2f} cap in {gate.cap_env}"
     return None
 
@@ -306,6 +331,10 @@ class LiveConfig:
 
 
 class LiveEngine:
+    _resident = False
+    _resident_rehearsal = False
+    _idle_check: Callable[[], Awaitable[None]] | None = None
+
     def __init__(
         self,
         config: LiveConfig,
@@ -330,17 +359,48 @@ class LiveEngine:
         state: LiveState | None = None,
     ) -> None:
         self.config = config
-        self.runtime_build = runtime_build
-        self.runtime_profile = runtime_profile
-        if config.leverage_daily_changes and (config.account_gate is not None or config.mainnet_limits is not None):
-            raise ValueError("daily leverage scheduling is only supported on Demo")
+        self.runtime_build, self.runtime_profile = runtime_build, runtime_profile
+        if config.mainnet_limits and config.mainnet_limits.equity_based and not self._resident:
+            raise ValueError("equity policy is exclusive to the protected resident")
+        self._continuous_budget = config.account_gate == CONTINUOUS_PAPER_GATE or self._resident
+        loss_budget = config.mainnet_limits.continuous_loss_usdt if config.mainnet_limits else None
+        if loss_budget is not None and (
+            not self._continuous_budget
+            or config.mainnet_limits is None
+            or not loss_budget.is_finite()
+            or not 0 < loss_budget < config.mainnet_limits.principal_usdt
+        ):
+            raise ValueError("continuous loss budget requires isolated Paper or protected resident and a valid limit")
+        if config.account_gate == CONTINUOUS_PAPER_GATE:
+            if (
+                type(venue) is not PaperVenue
+                or config.mainnet_attended
+                or config.portfolio.vol_target not in (0.175, 0.35, 0.4, 0.45, 0.5)
+                or not config.mainnet_limits
+                or not config.mainnet_limits.planned_gross_usdt
+                or not config.universe_refresh
+                or config.universe_pinned
+                or not config.leverage_tiers
+                or max(config.leverage_tiers) > 10
+            ):
+                raise ValueError("continuous research requires isolated local Paper with explicit limits")
+        elif config.account_gate == PAPER_DEMO_GATE:
+            if type(venue) is not PaperVenue or config.portfolio.vol_target != 0.175 or not config.mainnet_limits:
+                raise ValueError("Demo parity requires the local Paper venue, Demo target and explicit limits")
+        elif (
+            config.leverage_daily_changes
+            and (config.account_gate is not None or config.mainnet_limits is not None)
+            and (
+                not self._resident
+                or (config.leverage_hysteresis, config.leverage_daily_changes)
+                != (24, 10 if config.mainnet_limits and config.mainnet_limits.equity_based else 5)
+            )
+        ):
+            raise ValueError("daily leverage scheduling requires Demo or the matching protected resident policy")
         if config.mainnet_limits is not None and (config.account_gate is None or order_concurrency != 1):
             raise ValueError("mainnet pilot limits require an account gate and serial order execution")
-        self.model = model
-        self.market = market
-        self.venue = venue
-        self.clock = clock
-        self.store = store
+        self.model, self.market, self.venue = model, market, venue
+        self.clock, self.store = clock, store
         self.alerts = alerts or WebhookAlerts("")
         # DL-Q6: the loop's own recording of the metrics it could read, which is what makes research
         # and live one source rather than two (KILL-Q11).  Optional, because a paper or offline run
@@ -383,9 +443,8 @@ class LiveEngine:
         # worse failure than the one the refusal prevents.  So the refusal lives in the store
         # and the exemption is explicit at the call site, rather than the store guessing which
         # caller it has.
-        self.state: LiveState = (
-            store.load(for_trading=journal_demo_orders or config.mainnet_limits is not None) if state is None else state
-        )
+        trading = journal_demo_orders or config.mainnet_limits is not None
+        self.state: LiveState = store.load(for_trading=trading) if state is None else state
         self.demo_orders = DemoOrders(venue, store, self.state) if journal_demo_orders else None
         if self.state.cycles > 0:  # M-004: this process is a restart, not a first start
             self.state.restarts = self.state.restarts + 1
@@ -571,8 +630,12 @@ class LiveEngine:
             try:
                 logger.info("venue clock offset: %+.1fs", int(await sync()) / 1000.0)
             except Exception as exc:
-                if self.config.mainnet_attended:
-                    raise MainnetExecutionBlocked("attended pilot could not synchronize the venue clock") from exc
+                if self.config.mainnet_attended or self._resident:
+                    raise MainnetExecutionBlocked(
+                        "attended pilot could not synchronize the venue clock"
+                        if self.config.mainnet_attended
+                        else "resident could not synchronize the venue clock"
+                    ) from exc
                 logger.warning("could not sync the venue clock (%s); the income window falls back to the host", exc)
         self.rules = await self.venue.rules()
         tradable = [symbol for symbol in self.universe if symbol in self.rules and self.rules[symbol].tradable]
@@ -650,12 +713,23 @@ class LiveEngine:
             raise RuntimeError("venue reports canTrade=false for this account")
         if gate is not None:
             # before the first write below (`_ensure_leverage`), so a refused start has sent nothing
-            venue_drawdown_ladder(gate.host, float(self.config.portfolio.vol_target))
-            self.equity_cap = gate.max_equity_usdt()
-            refusal = account_gate_refusal(gate, self.state, snapshot, cap=self.equity_cap)
+            if gate not in (PAPER_DEMO_GATE, CONTINUOUS_PAPER_GATE):
+                venue_drawdown_ladder(gate.host, float(self.config.portfolio.vol_target))
+            if limits and limits.equity_based:
+                limits.at_snapshot(snapshot)
+                if first_gated_start and snapshot.account.usdt_equity != snapshot.equity:
+                    raise MainnetExecutionBlocked("initial USDT and account equity disagree")
+                self.equity_cap = None
+            else:
+                self.equity_cap = gate.max_equity_usdt()
+            refusal = account_gate_refusal(
+                gate, self.state, snapshot, cap=self.equity_cap, resident_mock=self._resident_rehearsal
+            )
             if refusal is not None:
                 raise RuntimeError(refusal)
         if limits is not None:
+            if self.state.continuous_budget_digest is not None and not self._continuous_budget:
+                raise MainnetExecutionBlocked("cannot reopen a continuous journal without its budget")
             if first_gated_start:
                 if self.store.cycles_path.exists() or self.store.trades_path.exists():
                     raise MainnetExecutionBlocked("mainnet trial state is missing for an existing trading record")
@@ -665,6 +739,10 @@ class LiveEngine:
                 raise MainnetExecutionBlocked("mainnet trial principal does not match the recorded principal")
             elif self.state.last_income_ms is None:
                 self._latch_mainnet_pilot("MAINNET_PILOT_INCOME_BASELINE_LOST")
+            if self._continuous_budget:
+                self._bind_continuous_budget(first_gated_start)
+                if not first_gated_start:
+                    await self._check_continuous_flows()
             await self._recover_mainnet_order()
             await self._check_mainnet_open_orders(ordinary=snapshot.open_orders)
         if gate is not None:
@@ -681,7 +759,14 @@ class LiveEngine:
                 await self._check_attended_pilot_cash_flows()
         self.state.leaving = [symbol for symbol in self.state.leaving if symbol in snapshot.positions]
         switching_stopped = kill_switch_engaged((self.config.kill_switch_path, *self.config.kill_switch_paths))
-        if not self.config.dry_run and not self.state.mainnet_pilot_stop and not switching_stopped:
+        frozen = self._continuous_budget and (
+            self.state.continuous_freeze or self.state.mainnet_pilot_day_stop == _utc_day(self.venue_now_ms())
+        )
+        if frozen:
+            actual = await self._mainnet_leverage()
+            if any(not self._mainnet_leverage_agrees(symbol, actual) for symbol in snapshot.positions):
+                raise MainnetExecutionBlocked("frozen account leverage mismatch")
+        elif not self.config.dry_run and not self.state.mainnet_pilot_stop and not switching_stopped:
             if self.config.leverage_mode != "by_vol":
                 # The tier memory belongs to `by_vol`.  Any other mode sends its own values below, so a later
                 # switch back re-tiers from scratch instead of trusting settings it no longer made.
@@ -693,7 +778,9 @@ class LiveEngine:
                     raise MainnetExecutionBlocked(
                         "mainnet startup leverage readback did not match the requested settings"
                     )
-            self.state.leverage_reasserted_day = _utc_day(self.clock.now_ms())
+            self.state.leverage_reasserted_day = _utc_day(
+                self.venue_now_ms() if self._resident else self.clock.now_ms()
+            )
         self._record_day_anchor(snapshot, account_read_from_ms, account_read_through_ms)
         # A3, and it has to be asked HERE: the line below is what makes the watermark non-None again,
         # so by the time `_ingest_income` reads it the evidence of the loss is already gone.
@@ -798,7 +885,13 @@ class LiveEngine:
             if stop.requested:
                 logger.info("stopping cleanly: %s", stop.reason)
                 break
-            bar = await wait_for_bar_close(self.clock, self.config.interval_ms, self.config.grace_seconds)
+            bar = await wait_for_bar_close(
+                self.clock,
+                self.config.interval_ms,
+                self.config.grace_seconds,
+                check=self._idle_check,
+                stopping=(lambda: stop.requested) if self._resident else None,
+            )
             if stop.requested:  # the signal arrived while we slept through the bar
                 logger.info("stopping cleanly before the cycle: %s", stop.reason)
                 break
@@ -913,6 +1006,25 @@ class LiveEngine:
                 window_seconds,
             )
 
+    async def _notify_resident_stop(self) -> None:
+        try:
+            async with asyncio.timeout(5):
+                intent = self.state.mainnet_order_intent or {}
+                symbol = intent.get("symbol") or ""
+                warning = (
+                    f"{symbol} 订单未核实，可能存在无止损仓位，请先在币安检查成交、仓位和条件单。不要重发。"
+                    if intent
+                    else "保护状态需复核，停机不会自动平仓。请先检查币安仓位和条件单。"
+                )
+                delivered = await self.alerts.send(
+                    f"北斗常驻交易已停机，请立即接管。{warning}原因 {self.state.mainnet_pilot_stop}",
+                    key="resident-stop",
+                )
+                if not delivered:
+                    logger.error("resident stop notification was not acknowledged")
+        except Exception:
+            logger.exception("resident stop notification failed")
+
     async def guarded_cycle(self, bar_open_ms: int) -> dict[str, Any] | None:
         self._cycle_record = None
         try:
@@ -982,6 +1094,9 @@ class LiveEngine:
                 }
             )
             logger.exception("cycle %s failed", bar_open_ms)
+            if self._resident and self.state.mainnet_pilot_stop:
+                await self._notify_resident_stop()
+                raise MainnetExecutionBlocked(self.state.mainnet_pilot_stop) from exc
             if self.state.mainnet_pilot_stop == MAINNET_EQUITY_LIMIT:
                 handoff = await self._mainnet_handoff("equity-cap")
                 self.store.append_mainnet_handoff(handoff)
@@ -1118,26 +1233,7 @@ class LiveEngine:
         if self.rebalance_window is not None and latest_bar_ms != expected:
             raise RuntimeError(f"cycle bar mismatch: expected {expected}, model {latest_bar_ms}")
         self._check_cycle_time(bar_open_ms)
-        # exposure throttle (D-015): one scalar on the whole book, driven by venue equity vs its high-water mark
-        #
-        # READ THIS BEFORE ENABLING `drawdown_throttle`.  The ruler here is VENUE equity, which on a
-        # multi-assets-margin account moves with the collateral's own price: L1-10 measures 52% of this
-        # account as collateral and 73% of its equity moves as repricing.  So a BTC selloff prints a
-        # drawdown against a high-water mark this book never earned, and the throttle would de-risk the
-        # strategy for a reason that has nothing to do with the strategy - in the bar where cutting
-        # exposure is most expensive.  R8's ladder measures `attributed_drawdown_state` precisely to
-        # take that term out (`_risk_ladder`'s docstring says so in as many words), so the system holds
-        # two rulers for one question and only one of them is clean.
-        #
-        # The line below runs anyway, every cycle, because `equity_hwm` is state and not a decision -
-        # `config.throttle` is disabled, `drawdown_scalar` returns 1.0, and nothing downstream moves.
-        # The trap is that the mark is ACCUMULATING while the rule that reads it is off: whoever flips
-        # `drawdown_throttle.enabled` inherits a peak set by a collateral price, possibly months old,
-        # and the throttle bites from its first cycle.  Enabling it therefore means re-deriving D-017
-        # at today's `vol_target` (the config says that much) AND re-basing this mark - or moving it
-        # onto the attributed series the ladder already computes, which is the repair that would leave
-        # one ruler instead of two.  `_ingest_income` re-bases it on external flows only, which is a
-        # different question (money arriving) from this one (the denominator is not the book).
+        # Equity repricing is not attributed drawdown. See docs/CONTINUOUS_EXECUTION.md before enabling D-015.
         hwm = max(self.state.equity_hwm or snapshot.equity, snapshot.equity)
         self.state.equity_hwm = hwm
         drawdown = 0.0 if hwm <= 0 else max(0.0, 1.0 - snapshot.equity / hwm)
@@ -1189,6 +1285,21 @@ class LiveEngine:
             daily_baseline_required=self._uses_usdt_day_anchor(),
             daily_equity=snapshot.account.usdt_equity if self._uses_usdt_day_anchor() else None,
         )
+        ranking_failed = bool(
+            getattr(self.pool, "independent", False) and universe_update and universe_update.get("error")
+        )
+        if ranking_failed:
+            decision.allow_increase = False
+            decision.reasons.append("MAINNET_POOL_UNAVAILABLE")
+            await self.alerts.send(
+                "北斗主网全市场排名不可用，暂停增仓并保留减仓和退出，下个小时重试", key="mainnet-pool"
+            )
+        if self._continuous_budget:
+            freeze = self._mainnet_pilot_reason(snapshot.equity)
+            if freeze:
+                decision.allow_increase = False
+                if freeze not in decision.reasons:
+                    decision.reasons.append(freeze)
         corrections = (
             correction_targets(snapshot, config.guards, decision.targets, self.sizing_equity(snapshot.equity))
             if (self.demo_orders is not None or config.mainnet_limits is not None) and not decision.skip_cycle
@@ -1356,6 +1467,11 @@ class LiveEngine:
             deescalating=bool(ladder.get("acting")),
             mandatory_reductions=corrections.keys(),
         )
+        if ranking_failed:
+            skipped.extend(
+                {"symbol": o.symbol, "reason": "MAINNET_POOL_UNAVAILABLE"} for o in orders if not o.reduce_only
+            )
+            orders = [o for o in orders if o.reduce_only]
         margin_debit = 0.0
         if config.leverage_mode == "by_vol" and decision.allow_increase:
             # `by_vol`: after the orders are planned - leverage decides none of them - and before the pre-check,
@@ -1414,7 +1530,10 @@ class LiveEngine:
             and self.equity_cap is not None
             and (await self.venue.account()).equity > self.equity_cap
         ):
-            self._latch_mainnet_pilot(MAINNET_EQUITY_LIMIT)
+            if self._continuous_budget:
+                self._freeze_increases()
+            else:
+                self._latch_mainnet_pilot(MAINNET_EQUITY_LIMIT)
         self._check_mainnet_pilot_completion(record)
         record["quarantined"] = await self._quarantine(reports)
         record["summary"] = _summarize(reports, record["orders"] if config.dry_run else [])
@@ -1453,7 +1572,7 @@ class LiveEngine:
             self.clock,
             poll_attempts=self.config.poll_attempts,
             poll_interval_seconds=self.config.poll_interval_seconds,
-            retry_fill_price=self.demo_orders is not None and self.config.mainnet_limits is None,
+            retry_fill_price=self._resident or (self.demo_orders is not None and self.config.mainnet_limits is None),
             before_submit=check_and_record if before_submit is not None or self.rebalance_window is not None else None,
         )
 
@@ -1466,29 +1585,15 @@ class LiveEngine:
         decision_closes: Mapping[str, float],
         at_ms: int | None = None,
     ) -> None:
-        """The three bookkeeping writes one order makes, in the order they have always been made.
-
-        ``at_ms`` is when THIS order finished.  ``None`` reads the clock here, which is where the
-        serial path has always read it; the concurrent path passes the instant its own order came
-        back, because a per-fill lateness stamped when the whole batch finished would be a different
-        measurement wearing the same name.
-        """
+        """Keep the completion time and decision close for every fill. See docs/CONTINUOUS_EXECUTION.md."""
         self.store.append_trade(
             {
                 "bar_open_ms": bar_open_ms,
-                # M-Q03 reads this: how late an entry was, per fill, so the metric can be "bar-hours
-                # held by a late entry" rather than "share of fills that were late" (KILL-R6).
                 "late_seconds": late_seconds(
                     bar_open_ms,
                     self.config.interval_ms,
                     at_ms=self.clock.now_ms() if at_ms is None else at_ms,
                 ),
-                # L1-04 / M-Q08: the price the BACKTEST would have entered at, recorded per fill so
-                # slippage can be measured against it.  The instrument used to read the venue mark
-                # from the cycle's snapshot, which is an index price sampled when the loop woke; the
-                # backtest enters at the execution bar's open, and in a continuous market that is the
-                # decision bar's close.  Measuring against the mark answered a question M-Q08 does
-                # not ask, and the 10 bps gate it was compared to was a fee-inclusive budget.
                 "decision_close": decision_closes.get(report.order.symbol),
                 **({"close_shares": self._close_shares(report.order)} if report.order.reduce_only else {}),
                 **report.to_dict(),
@@ -1538,7 +1643,8 @@ class LiveEngine:
         limits = self.config.mainnet_limits
         assert limits is not None
         actual = readback.get(symbol, 0)
-        return 0 < actual <= limits.leverage and actual == self.state.leverage_set.get(symbol)
+        cap = min(limits.leverage, limits.leverage_ceiling)
+        return type(actual) is int and 0 < actual <= cap and actual == self.state.leverage_set.get(symbol)
 
     def _latch_mainnet_stop(self, intent: MainnetOrderIntent) -> None:
         paths = (self.config.kill_switch_path, *self.config.kill_switch_paths)
@@ -1554,6 +1660,46 @@ class LiveEngine:
         if not all(path.exists() for path in paths):
             engage_kill_switches(paths, f"{self.state.mainnet_pilot_stop}\n")
 
+    def _continuous_protection_terms(self) -> tuple[str, ...]:
+        return ()
+
+    def _bind_continuous_budget(self, initial: bool) -> None:
+        # A new principal or policy needs a separately reconciled journal.
+        terms = (
+            construction_fingerprint(self.config)["digest"],
+            self.equity_cap,
+            self._continuous_protection_terms(),
+        )
+        digest = hashlib.sha256(json.dumps(terms).encode()).hexdigest()
+        if initial:
+            self.state.continuous_budget_digest = digest
+        elif self.state.continuous_budget_digest != digest:
+            raise MainnetExecutionBlocked("continuous budget missing or changed since startup")
+        elif not self.state.day or not self.state.day_start_equity or self.state.day_start_equity <= 0:
+            raise MainnetExecutionBlocked("missing continuous daily equity baseline")
+
+    async def _check_continuous_flows(self) -> None:
+        # Paper income excludes the lower endpoint. Recheck that millisecond for a late transfer.
+        since, now = self.state.last_income_ms, self.venue_now_ms()
+        if since is None or since > now:
+            self._latch_mainnet_pilot("MAINNET_PILOT_INCOME_CLOCK_MISMATCH")
+            raise MainnetExecutionBlocked("unverified continuous income window")
+        rows = await self.venue.income(max(0, since - 1), now)
+        if any(row.get("incomeType") not in INCOME_TYPES for row in rows):
+            self._latch_mainnet_pilot("MAINNET_PILOT_EXTERNAL_CASH_FLOW")
+            raise MainnetExecutionBlocked("continuous cash flow requires a new baseline")
+
+    def _freeze_increases(self, reason: str = "PAPER_PROFIT_CAP_FREEZE") -> None:
+        if not self._continuous_budget:
+            raise MainnetExecutionBlocked("continuous risk policy has no live release")
+        if self.state.continuous_freeze is None:
+            self.state.continuous_freeze = reason
+            try:
+                self.store.save(self.state)
+            except Exception:
+                self.state.continuous_freeze = None
+                raise
+
     def _mainnet_pilot_reason(self, equity: float) -> str | None:
         limits = self.config.mainnet_limits
         assert limits is not None
@@ -1561,8 +1707,16 @@ class LiveEngine:
         if reason is None:
             if limits.total_loss_reached(equity):
                 reason = "MAINNET_PILOT_TOTAL_LOSS"
+            elif (
+                limits.continuous_loss_usdt is not None
+                and limits.principal_usdt - amount(equity) >= limits.continuous_loss_usdt
+            ):
+                self._freeze_increases("PAPER_TOTAL_LOSS_FREEZE")
             elif self.equity_cap is not None and equity > self.equity_cap:
-                reason = MAINNET_EQUITY_LIMIT
+                if self._continuous_budget:
+                    self._freeze_increases()
+                else:
+                    reason = MAINNET_EQUITY_LIMIT
         day = _utc_day(self.venue_now_ms())
         if reason is None and self.config.mainnet_attended:
             started = self.state.mainnet_pilot_started_ms
@@ -1573,6 +1727,10 @@ class LiveEngine:
             return reason
         if self.state.day == day:
             start = self.state.day_start_equity
+            if limits.equity_based:
+                if not start or not math.isfinite(start) or start <= 0 or limits.daily_loss_reached(equity, start):
+                    return "MAINNET_DAILY_LOSS_LIMIT"
+                return self.state.continuous_freeze
             if (
                 self.state.mainnet_pilot_day_stop != day
                 and start
@@ -1583,6 +1741,8 @@ class LiveEngine:
                 self.store.save(self.state)
             if self.state.mainnet_pilot_day_stop == day:
                 return "MAINNET_DAILY_LOSS_LIMIT"
+        if self._continuous_budget and self.state.continuous_freeze:
+            return self.state.continuous_freeze
         return None
 
     def _check_mainnet_pilot_completion(self, record: dict[str, Any] | None = None) -> None:
@@ -1638,9 +1798,32 @@ class LiveEngine:
         if ack is None or not ack.is_terminal:
             return False
         account, positions = await gather_reads(self.venue.account(), self.venue.positions())
-        if {s: p.qty for s, p in account.positions.items() if p.qty} != {
-            s: p.qty for s, p in positions.items() if p.qty
-        }:
+        # A new open can be temporarily absent from either or both reads. Only re-read
+        # after a matching terminal fill. Never retry a write or accept conflicting sizes.
+        left = {s: amount(p.qty) for s, p in account.positions.items() if p.qty}
+        right = {s: amount(p.qty) for s, p in positions.items() if p.qty}
+        sym = intent.symbol
+        if (
+            self._resident
+            and not intent.reduce_only
+            and intent.qty_before is not None
+            and Decimal(intent.qty_before) == 0
+            and ack.filled
+            and intent.matches_terminal_ack(ack)
+            and (sym not in left or sym not in right)
+        ):
+            expected = left | {sym: ack.executed_qty * ack.side.sign}
+            previous = {s: q for s, q in expected.items() if s != sym}
+            if left not in (previous, expected) or right not in (previous, expected):
+                return False
+            await self.clock.sleep(0.25)
+            account, positions = await gather_reads(self.venue.account(), self.venue.positions())
+            if any(
+                {s: amount(p.qty) for s, p in book.items() if p.qty} != expected
+                for book in (account.positions, positions)
+            ):
+                return False
+        elif left != right:
             return False
         position = positions.get(intent.symbol)
         return intent.agrees_with(ack, position.qty if position else 0.0)
@@ -1718,7 +1901,7 @@ class LiveEngine:
         decision_closes: Mapping[str, float],
     ) -> list[ExecutionReport]:
         limits, equity_cap = self.config.mainnet_limits, self.equity_cap
-        assert limits is not None and equity_cap is not None
+        assert limits is not None and (equity_cap is not None or limits.equity_based)
         await self._check_mainnet_open_orders()
         if not orders:
             return []
@@ -1731,6 +1914,11 @@ class LiveEngine:
         reports: list[ExecutionReport] = []
         blocked: set[str] = set()
         account_shape = await self._live_account_shape_refusal() if leverage else None
+        if limits.planned_gross_usdt is not None and any(
+            not self._mainnet_leverage_agrees(symbol, leverage) for symbol in self.managed_symbols()
+        ):
+            # Any drift blocks the entire budgeted batch of adds, never reductions.
+            account_shape = account_shape or "MAINNET_LEVERAGE_READBACK"
         for order in orders:
             if self.config.mainnet_attended and not order.reduce_only:
                 await self._check_attended_pilot_cash_flows()
@@ -1741,13 +1929,21 @@ class LiveEngine:
                     order, snapshot, equity_cap=equity_cap, day_start_equity=self.state.day_start_equity
                 )
                 reason = reason or account_shape or exposure_refusal(snapshot, self.config.guards, order)
-                if reason is None:
+                leverage_ok = self._mainnet_leverage_agrees(order.symbol, leverage)
+                # A valid resident add enters ProtectedExecution._submit_mainnet_order synchronously.
+                # Its first await checks both order books, hedge mode and ledger. Never cache across orders.
+                if reason is None and not (
+                    self._resident and limits.equity_based and leverage_ok and snapshot.positions_agree()
+                ):
                     await self._check_mainnet_open_orders()
-                if not self._mainnet_leverage_agrees(order.symbol, leverage):
+                if not leverage_ok:
                     reason = reason or "MAINNET_LEVERAGE_READBACK"
                 if reason is None and not snapshot.positions_agree():
                     reason = "ACCOUNT_POSITION_ENDPOINTS_DISAGREE"
                 if reason:
+                    if limits.correctable(reason) or (limits.equity_based and reason == "MAINNET_DAILY_LOSS_LIMIT"):
+                        record.setdefault("skipped", []).append({"symbol": order.symbol, "reason": reason})
+                        continue
                     if limits.planned_gross_usdt is not None and reason in {
                         "MAINNET_GROSS_LIMIT",
                         "MAINNET_SYMBOL_LIMIT",
@@ -1768,7 +1964,11 @@ class LiveEngine:
             )
             if report is None:
                 continue
-            if not order.reduce_only and report.ack is not None and limits.fill_exceeds_order_budget(report.ack):
+            if (
+                not order.reduce_only
+                and report.ack is not None
+                and limits.at_snapshot(snapshot).fill_exceeds_order_budget(report.ack)
+            ):
                 blocked.add("MAINNET_PILOT_ORDER_FILL_LIMIT")
             reports.append(report)
         if blocked:
@@ -1786,6 +1986,29 @@ class LiveEngine:
     ) -> ExecutionReport | None:
         if self.state.mainnet_order_intent:
             raise MainnetExecutionBlocked("reconcile the pending mainnet order before submitting another")
+        submitted_limits = self.config.mainnet_limits
+        if self._continuous_budget and not order.reduce_only:
+            await self._check_continuous_flows()
+            if self.config.mainnet_limits and self.config.mainnet_limits.equity_based:
+                fresh = await take_snapshot(self.venue, self.managed_symbols())
+                position = fresh.positions.get(order.symbol)
+                if (
+                    not fresh.positions_agree()
+                    or fresh.open_orders
+                    or amount(position.qty if position else 0.0) != amount(qty_before)
+                ):
+                    raise MainnetExecutionBlocked("equity order snapshot changed")
+                reason = self._mainnet_pilot_reason(fresh.equity) or self.config.mainnet_limits.refusal(
+                    order, fresh, equity_cap=None, day_start_equity=self.state.day_start_equity
+                )
+                submitted_limits = self.config.mainnet_limits.at_snapshot(fresh)
+                if submitted_limits.correctable(reason) or reason == "MAINNET_DAILY_LOSS_LIMIT":
+                    record.setdefault("skipped", []).append({"symbol": order.symbol, "reason": reason})
+                    return None
+            else:
+                reason = self._mainnet_pilot_reason((await self.venue.account()).equity)
+            if reason or self.state.day != _utc_day(self.venue_now_ms()):
+                raise MainnetExecutionBlocked(reason or "continuous day baseline is stale")
         intent = MainnetOrderIntent(
             order.symbol,
             order.client_order_id,
@@ -1799,8 +2022,8 @@ class LiveEngine:
             close_shares=self._close_shares(order),
         )
 
-        if not order.reduce_only and self.config.mainnet_limits is not None:
-            intent = replace(intent, approved_order_usdt=str(self.config.mainnet_limits.order_usdt))
+        if not order.reduce_only and submitted_limits is not None:
+            intent = replace(intent, approved_order_usdt=str(submitted_limits.order_usdt))
 
         def save_intent() -> None:
             if not self.state.mainnet_order_intent:
@@ -1831,7 +2054,7 @@ class LiveEngine:
                 self._record_fill(report, record, bar_open_ms=bar_open_ms, decision_closes=decision_closes)
             if report.status == "UNKNOWN":
                 raise MainnetExecutionBlocked(f"mainnet order {intent.client_order_id} is unresolved")
-            limits = self.config.mainnet_limits
+            limits = submitted_limits
             if (
                 not order.reduce_only
                 and limits is not None
@@ -1845,6 +2068,16 @@ class LiveEngine:
                 self._latch_mainnet_stop(intent)
             raise
         return report
+
+    async def _execute_resident_entries(
+        self,
+        orders: Sequence[PlannedOrder],
+        record: dict[str, Any],
+        *,
+        bar_open_ms: int,
+        decision_closes: Mapping[str, float],
+    ) -> list[ExecutionReport]:
+        raise MainnetExecutionBlocked("equity entries require a protected resident")
 
     async def _execute_budgeted_batch(
         self,
@@ -1882,6 +2115,25 @@ class LiveEngine:
             default_leverage=config.leverage,
         )
         planned, skipped, budget = budget_risk_increases(increases, snapshot, limits, self.rules)
+        flat_entry = planned and not (reductions or snapshot.positions or record.get("positions_before"))
+        if (
+            flat_entry
+            and limits.allocation == "side_minimum"
+            and not entry_directions_match(record.get("targets"), planned)
+        ):
+            veto = "MAINNET_ENTRY_DIRECTION_MISMATCH"
+            skipped.extend({"symbol": order.symbol, "reason": veto} for order in planned)
+            planned = []
+            budget.update(blocking_reason=veto, planned_add_usdt=0.0, projected_gross_usdt=0.0)
+        capacity = getattr(self.venue, "entry_capacity", None)
+        serial = self._resident and limits.equity_based and not config.dry_run
+        if planned and not serial and callable(capacity) and not capacity(len(planned)):
+            reason = "MAINNET_REQUEST_RESERVE"
+            skipped.extend({"symbol": order.symbol, "reason": reason} for order in planned)
+            planned = []
+            budget.update(planned_add_usdt=0.0, projected_gross_usdt=budget["standing_gross_usdt"])
+            record.setdefault("guard_reasons", []).append(reason)
+            await self.alerts.send("北斗：请求额度不足，本轮暂停增仓，保留减仓和对账。", key="request-reserve")
         if reason is not None:
             budget["blocking_reason"] = reason
         record["margin"] = margin
@@ -1891,14 +2143,24 @@ class LiveEngine:
             for order in (*reductions, *planned):
                 record["orders"].append({**order.to_dict(), "status": "DRY_RUN"})
         elif planned:
-            reports.extend(
-                await self._execute_mainnet_orders(
-                    planned, record, bar_open_ms=bar_open_ms, decision_closes=decision_closes
+            execute = self._execute_resident_entries if serial else self._execute_mainnet_orders
+            added = await execute(planned, record, bar_open_ms=bar_open_ms, decision_closes=decision_closes)
+            reports.extend(added)
+            if serial:
+                # Value only attempted legs at the same conservative prices as the original plan.
+                attempted = sum(
+                    r.order.quantity * amount(max(r.order.price, snapshot.prices[r.order.symbol])) for r in added
                 )
-            )
+                budget.update(
+                    planned_add_usdt=float(attempted),
+                    projected_gross_usdt=float(budget["standing_gross_usdt"] or 0) + float(attempted),
+                )
             after = await take_snapshot(self.venue, self.managed_symbols())
             self._mainnet_pilot_reason(after.equity)
             _, exposure_problem = limits.checked_exposure(after)
+            if limits.correctable(exposure_problem):
+                record.setdefault("guard_reasons", []).append("MAINNET_SYMBOL_LIMIT")
+                exposure_problem = None
             if exposure_problem or after.foreign_positions:
                 reason = exposure_problem or "MAINNET_ACCOUNT_OR_POSITION_MISMATCH"
                 self._latch_mainnet_pilot(reason)
@@ -2118,6 +2380,10 @@ class LiveEngine:
         )
         return delivered
 
+    async def _check_flatten_order_books(self, before: Mapping[str, Any]) -> None:
+        if before["ordinary_open_orders"] or before["conditional_orders_open"]:
+            raise MainnetExecutionBlocked("mainnet account has outstanding ordinary or conditional orders")
+
     async def flatten(self) -> list[ExecutionReport]:
         """Close positions with reduce-only orders, with persistent readbacks for mainnet."""
         gate = self.config.account_gate
@@ -2149,8 +2415,7 @@ class LiveEngine:
                 raise MainnetExecutionBlocked("reconcile the pending mainnet order before flattening")
             if not before["readback_complete"]:
                 raise MainnetExecutionBlocked("mainnet exit readback unavailable before flatten")
-            if before["ordinary_open_orders"] or before["conditional_orders_open"]:
-                raise MainnetExecutionBlocked("mainnet account has outstanding ordinary or conditional orders")
+            await self._check_flatten_order_books(before)
             reports = await self._flatten_positions(journalled=True)
         except Exception:
             incomplete = await self._mainnet_handoff("exit-incomplete")
@@ -2217,8 +2482,16 @@ class LiveEngine:
         """
         if self.config.account_gate is None:
             return equity
+        if (
+            self.config.mainnet_limits
+            and self.config.mainnet_limits.equity_based
+            and self.state.continuous_budget_digest
+        ):
+            return equity
         if self.equity_cap is None:
             raise RuntimeError("a gated loop sized a cycle before startup read its capital cap")
+        if self._continuous_budget and self.config.mainnet_limits:
+            return min(equity, float(self.config.mainnet_limits.principal_usdt))
         return min(equity, self.equity_cap)
 
     async def _quarantine(self, reports: Sequence[ExecutionReport]) -> list[str]:
@@ -2479,14 +2752,14 @@ class LiveEngine:
         limits = self.config.mainnet_limits
         for symbol, leverage in wanted.items():
             if limits is not None:
-                leverage = min(leverage, limits.leverage)
+                leverage = min(leverage, limits.leverage, limits.leverage_ceiling)
             if not reassert and self.state.leverage_set.get(symbol) == leverage:
                 continue
             try:
                 applied = await self.venue.set_leverage(symbol, leverage)
                 if self.config.leverage_daily_changes and (type(applied) is not int or applied != leverage):
                     raise ValueError(f"unexpected leverage acknowledgement {applied} for {leverage}x")
-                if limits is not None and applied != leverage:
+                if limits is not None and (type(applied) is not int or applied != leverage):
                     raise MainnetExecutionBlocked(
                         f"leverage acknowledgement {applied} differs from requested {leverage}"
                     )
@@ -2501,7 +2774,8 @@ class LiveEngine:
             self.state.leverage_set[symbol] = sent[symbol] = int(applied)
         if refused:
             listed = "、".join(f"{symbol} {wanted[symbol]}x" for symbol in sorted(refused))
-            await self.alerts.send(f"北斗 交易所杠杆下发被拒：{listed}；保留原设置，循环照常", key="leverage-refused")
+            action = "暂停增仓，核对交易所设置" if limits else "保留原设置，循环照常"
+            await self.alerts.send(f"北斗 交易所杠杆下发被拒：{listed}。{action}", key="leverage-refused")
         return sent, refused
 
     async def _bracket_tables(self, day: str) -> dict[str, list[tuple[float, int]]]:
@@ -2518,15 +2792,20 @@ class LiveEngine:
     async def _retier_leverage(self, targets: Any, weights: Mapping[str, float], snapshot: Snapshot) -> dict[str, Any]:
         """`by_vol`, once a cycle and before the margin pre-check: move each exchange leverage toward its vol tier.
 
-        Daily reassertion repairs drift. Only changes consume the Demo allowance, including
+        Daily reassertion repairs drift. Only changes consume the daily allowance, including
         reservations whose sends fail. Dry runs neither change settings nor consume allowance.
         """
-        config, managed, day = self.config, self.managed_symbols(), _utc_day(self.clock.now_ms())
+        time_ms = self.venue_now_ms() if self._resident else self.clock.now_ms()
+        config, managed, day = self.config, self.managed_symbols(), _utc_day(time_ms)
         tables = await self._bracket_tables(day)
         cap = config.guards.max_gross, config.margin_cap, config.max_leverage
         first = {symbol: rows[0][1] for symbol, rows in tables.items() if rows}  # bracket 1, what `auto` reads
         limit = config.leverage_daily_changes
         used = self.state.leverage_changes_used if self.state.leverage_changes_day == day else 0
+        tiers = config.leverage_tiers
+        if (limits := config.mainnet_limits) is not None:
+            ceiling = min(limits.leverage, limits.leverage_ceiling)
+            tiers = tuple(sorted({min(t, ceiling) for t in tiers}))
         plan = plan_leverage(
             managed=managed,
             sigma=dict(getattr(targets, "asset_vol", {}) or {}),
@@ -2541,7 +2820,7 @@ class LiveEngine:
             tables=tables,
             base=derive_leverage(*cap),
             sigma_ref=config.leverage_sigma_ref,
-            tiers=config.leverage_tiers,
+            tiers=tiers,
             cycles=config.leverage_hysteresis,
             change_budget=max(0, limit - used) if limit else None,
         )
@@ -2686,18 +2965,14 @@ class LiveEngine:
         return strategy_shares(self.state.last_contributions, self.config.strategy_weights, order.symbol)
 
     async def _own_trade_ids(
-        self, since: int, now: int, close_shares: dict[tuple[str, str], dict[str, float]] | None = None
+        self,
+        since: int,
+        now: int,
+        close_shares: dict[tuple[str, str], dict[str, float]] | None = None,
+        *,
+        fee_fills: list[dict[str, Any]] | None = None,
     ) -> set[tuple[str, str]] | None:
-        """Trade ids in the window that came from an order this loop placed (D-032).
-
-        An income row names a ``tradeId`` and nothing else about provenance; a userTrades row carries that
-        id plus the ``orderId``, and every order the loop placed is in trades.jsonl with its order id.  So
-        the join is income.tradeId -> userTrades.orderId -> our own order ids.
-
-        Returns ``None`` when the reconciliation cannot be done - the venue has no userTrades, or the call
-        failed.  ``None`` means "attribute everything as before", which is the old behaviour: a monitor
-        that cannot run must not silently reclassify a whole cycle's P&L as somebody else's.
-        """
+        """Join income to user trades and local order IDs. None means provenance was unavailable. See docs/CONTINUOUS_EXECUTION.md."""
         probe = getattr(self.venue, "user_trades", None)
         if not callable(probe):
             return None
@@ -2708,6 +2983,8 @@ class LiveEngine:
             if self.demo_orders is not None or self.config.mainnet_limits is not None:
                 raise
             return None
+        if fee_fills is not None:
+            fee_fills.extend(fills)
         own_orders = self._placed_order_ids()
         if close_shares is not None and fills:
             owners = {
@@ -2753,21 +3030,7 @@ class LiveEngine:
             return self.clock.now_ms()
 
     async def _note_lost_income_watermark(self) -> dict[str, Any] | None:
-        """No `last_income_ms` on a loop that has already run cycles: the watermark was LOST (A3).
-
-        The two states are one value apart and mean opposite things.  On a first start `None` is the
-        truth - there is no earlier income to ingest - and the loop rightly starts the window at now.
-        On a loop with `cycles > 0` the same `None` means the only copy of the watermark went away
-        (a state file that would not parse, an edit, a restore from an older copy), and starting the
-        window at now drops every income row earned since the last real cycle, permanently: the rows
-        are never re-queried, so they never reach `attribution.jsonl` and M-010's 30-day series has a
-        hole that reads exactly like a shorter run.  `decay_watch` sees `live_windows` shrink and
-        cannot tell the two apart, which is why this has to be said out loud at the moment it happens
-        rather than inferred later.
-
-        Says it once per process (`alerts.send` dedups on the key), and leaves the fact for the first
-        cycle row to carry so the record - not only the operator's channel - holds it.
-        """
+        """Report a missing watermark once. Never infer a clean first start after completed cycles. See docs/CONTINUOUS_EXECUTION.md."""
         if self.state.last_income_ms is not None or self.state.cycles <= 0:
             return None
         fact = {
@@ -2794,34 +3057,7 @@ class LiveEngine:
     async def _ingest_income(
         self, bar_open_ms: int, equity: float, *, balance_read_from_ms: int | None = None
     ) -> dict[str, Any]:
-        """Income rows since the last cycle: strategy attribution plus external cash-flow detection.
-
-        Trading income is attributed to the strategies that held the book at
-        the previous cycle (its bar is recorded on the row).  Deposits,
-        withdrawals and demo-account resets (E-044: a reset showed up as
-        TRANSFER rows with the positions simply gone) make equity
-        non-comparable, so they re-baseline the day-start equity and the
-        high-water mark and are flagged on the cycle record for the drift
-        check to skip.
-
-        Both ends of the window are on the *venue's* clock (D-030).  ``startTime``/``endTime`` are query
-        parameters, so unlike a signed request's ``timestamp`` they are not corrected by the -1021 resync:
-        with the host an hour behind the venue (measured 2026-09-04) the loop asked for an hour-old window
-        and could not see anything more recent.  Proven the same day: after a manual flatten, 96 rows worth
-        +23.98 USDT sat at venue times 07:51-07:53 while the loop was querying [06:53, 06:58] and ingesting
-        nothing.  Income was not lost - it arrived an hour late, attributed to the book held an hour after
-        it was earned, which is exactly the corruption M-010 cannot tolerate.  The first cycle after this
-        change queries from the old host-basis watermark to venue-now, one wider window that recovers the
-        gap; from then on the watermark is venue-basis and the window is contiguous.
-
-        FUNDING_FEE rows are the exception (2026-09-27).  The venue stamps them at the settlement and
-        publishes them later, and this window starts where the last one ended, so a row stamped before
-        that and published after it was never asked for again: 6 of 507 recorded over 36 settlements.
-        They are read from a window that trails this one by `FUNDING_SETTLE_LAG_MS` instead
-        (`_settled_funding`), and one stamped before `since` was paid by the book BEFORE
-        `last_contributions` - the cycle in between has traded - so it is credited to that book, under
-        its bar, in a record of its own (`_late_funding_record`).
-        """
+        """Use venue time and separate funding cutoffs. Attribute late funding to the previous book. See docs/CONTINUOUS_EXECUTION.md."""
         now = self.venue_now_ms()
         # Reachable when a cycle runs without `startup` having asked first (`run_cycle` is called
         # directly by the reproduction path and by tests); the alert key makes the two at most one
@@ -2847,6 +3083,8 @@ class LiveEngine:
                 self._latch_mainnet_pilot("MAINNET_PILOT_INCOME_CLOCK_MISMATCH")
             logger.warning("income watermark is %d ms ahead of the clock; skipping ingestion this cycle", skew)
             return {"total": 0.0, "rows": 0, "by_type": {}, "rebaselined": False, "clock_skew_ms": skew}
+        if self._continuous_budget:
+            await self._check_continuous_flows()
         fetched = await self.venue.income(since, now)
         anchor = self.state.day_start_observed_ms
         day_flow = (
@@ -2895,7 +3133,9 @@ class LiveEngine:
             self.state.last_contributions or self.demo_orders is not None or self.config.mainnet_limits is not None
         ):
             close_shares: dict[tuple[str, str], dict[str, float]] = {}
-            own_trade_ids = await self._own_trade_ids(since, now, close_shares)
+            fee_fills: list[dict[str, Any]] = []
+            own_trade_ids = await self._own_trade_ids(since, now, close_shares, fee_fills=fee_fills)
+            receipts = commission_receipts(fee_fills, charged, own_trade_ids)
             result = attribute(
                 charged,
                 self.state.last_contributions,
@@ -2927,6 +3167,7 @@ class LiveEngine:
                             if (keys := [key for row in charged if (key := event_key(row))])
                             else {}
                         ),
+                        **({"order_fees": receipts} if receipts else {}),
                         **result,
                     }
                 )
@@ -2969,22 +3210,7 @@ class LiveEngine:
     async def _settled_funding(
         self, since: int, now: int
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, int] | None]:
-        """FUNDING_FEE rows of ``(last_funding_ms, now - FUNDING_SETTLE_LAG_MS]``: (late, current, window).
-
-        Late is stamped before ``since``, so paid by the book before `last_contributions`; current is
-        the main window's own book.  The same endpoint filtered here rather than by ``incomeType``, so
-        the port, the paper venue and every fake keep one signature; the other types it returns were
-        the main window's, read when it was their turn.  Half-open because `/fapi/v1/income` includes
-        both ends and consecutive windows share one: a row on it belongs to exactly one.  A row whose
-        stamp cannot be read stays with the current book rather than being dropped.
-
-        Not caught: nothing has been written or moved yet, so a failure here costs this cycle and loses
-        nothing.  Skipping the window instead would leave the funding watermark two books behind the
-        main one, and a single previous book could no longer say who paid.  That limit holds anyway
-        when two ingestions land less than the lag apart (a restart's ``--immediate`` cycle re-running
-        a bar that was just traded): the older part of the stretch is then credited to the newer book,
-        still counted once, one bar late.
-        """
+        """Read (last_funding_ms, now - lag], propagating failures before advancing either watermark. See docs/CONTINUOUS_EXECUTION.md."""
         start, until = int(self.state.last_funding_ms or since), now - FUNDING_SETTLE_LAG_MS
         if until <= start:
             return [], [], None
@@ -3003,15 +3229,7 @@ class LiveEngine:
         return late, current, {"since_ms": start, "until_ms": until, "rows": len(late) + len(current)}
 
     def _late_funding_record(self, late: list[dict[str, Any]], since: int) -> dict[str, Any] | None:
-        """Funding stamped before ``since``, credited to the book that held the position when it was paid.
-
-        That is the book the previous ingestion charged its window to (`income_prev_*`), and its bar is
-        where these rows would have landed had they been visible in time.  ``own_trade_ids`` is the
-        empty set, not None: funding carries no tradeId, so D-032's split never consults it and every
-        row stays with the book - and ``reconciled`` says the split is complete, rather than reading as
-        a userTrades call that failed.  With no previous book (a first start) nothing held the position,
-        which is how the main window treats a cycle without contributions: not credited, but said.
-        """
+        """Credit delayed funding to the previous book. See docs/CONTINUOUS_EXECUTION.md."""
         if not late:
             return None
         book, bar = self.state.income_prev_contributions, self.state.income_prev_bar_ms
@@ -3024,40 +3242,24 @@ class LiveEngine:
         return {"bar_open_ms": bar, "since_ms": start, "until_ms": since, "late_funding": True, **result}
 
     async def _risk_ladder(self, bar_open_ms: int) -> dict[str, Any]:
-        """R8 / DL-G7: de-escalate the book on ATTRIBUTED drawdown, after two cycles of grace.
-
-        Two sentences in this file and in `risk_budget.py` say the acting is deliberately not
-        automated, and they are about the equity instrument: 52% of this account is collateral and
-        73% of its equity moves are repricing, so a rule that de-risked on that reading would pay a
-        real cost for a number that was never about the book.  `attributed_drawdown_state` takes that
-        term out - which is what makes this one defensible, and the only reason it acts (R8, KILL-AR-05).
-
-        The rungs and the grace live in `Policy`, so they are inside `policy_digest()` and the loop
-        already records that every cycle (R9).  Changing one is visible in the record without anything
-        further being added here.  The RULE they parameterise lives in
-        `beidou_alpha.overlays.ladder.ladder_step`, pure and replayable; what is left in this method is
-        the I/O it needs - read the record, persist the standing rung, page the operator - and no
-        branch of its own.  Before that split the state machine could not be evaluated without an
-        engine, so four `scratchpad/` scripts rewrote it and D-035 cites numbers they produced.
-
-        The grace is two cycles: the first crossing alerts and does nothing, because a single late
-        income page or one outsized fill must not halve the risk budget by itself.  The record needs no
-        special "before" and "after" rows - every cycle already carries this block, so the transition
-        is the pair of adjacent cycles.  It is deliberately NOT written to
-        `governance/transactions.jsonl`: that file is a registry-digest chain and `closed()` reads it as
-        one, so a row that changes no registry digest would break the chain it is meant to prove.
-        """
+        """Persist the attributed drawdown ladder separately from equity repricing and registry changes. See docs/CONTINUOUS_EXECUTION.md."""
         policy = Policy()
         base = float(self.config.portfolio.vol_target)
         gate = self.config.account_gate
         # mainnet acts on its own rungs (M2), which live outside `Policy` so demo's digest does not move; the
         # ruler's `action` label is built from the same rungs, since the class defaults describe demo's
         rungs, params = policy.drawdown_ladder, RiskBudgetParams()
-        if gate is not None:
+        if gate is not None and gate not in (PAPER_DEMO_GATE, CONTINUOUS_PAPER_GATE):
             rungs = venue_drawdown_ladder(gate.host, base)
             (first_at, first_to), (last_at, last_to) = sorted(rungs, reverse=True)
             params = RiskBudgetParams(
                 deescalate_at=-first_at, rollback_at=-last_at, deescalate_to=first_to, rollback_to=last_to
+            )
+        if gate == CONTINUOUS_PAPER_GATE:
+            # Same relative cuts as Demo for sensitivity analysis only.
+            rungs = ((-0.2803, base * 0.75), (-0.4005, base * 0.5))
+            params = RiskBudgetParams(
+                deescalate_at=0.2803, rollback_at=0.4005, deescalate_to=base * 0.75, rollback_to=base * 0.5
             )
         step = ladder_step(
             reading=attributed_drawdown_state(
@@ -3162,7 +3364,15 @@ class LiveEngine:
         be able to write an unbounded number of rows out of this one.
         """
         started = self.clock.now_ms()
-        await self.clock.sleep(self.backoff_seconds())
+        delay = self.backoff_seconds()
+        if self._idle_check is None:
+            await self.clock.sleep(delay)
+        else:
+            while delay > 0:
+                slice_seconds = min(60.0, delay)
+                await self.clock.sleep(slice_seconds)
+                await self._idle_check()
+                delay -= slice_seconds
         resumed = self.clock.now_ms()
         interval = self.config.interval_ms
         # Always set by `run()` before the first cycle; 0.0 only when a cycle is driven directly.
@@ -3776,7 +3986,7 @@ def construction_fingerprint(config: LiveConfig) -> dict[str, Any]:
     }
     limits = config.mainnet_limits
     if limits is not None and limits.planned_gross_usdt is not None:
-        payload["batch_order_budget"] = {
+        batch: dict[str, Any] = {
             "planned_gross_usdt": str(limits.planned_gross_usdt.normalize()),
             "hard_gross_usdt": str(limits.gross_usdt.normalize()),
             "order_usdt": str(limits.order_usdt.normalize()),
@@ -3784,6 +3994,20 @@ def construction_fingerprint(config: LiveConfig) -> dict[str, Any]:
             "daily_loss_usdt": str(limits.daily_loss_usdt.normalize()),
             "max_leverage": limits.leverage,
         }
+        if limits.allocation == "side_minimum":
+            batch.update(allocation=limits.allocation, flat_entry_directions="match_targets")
+        if limits.continuous_loss_usdt is not None:
+            batch["continuous_loss_usdt"] = str(limits.continuous_loss_usdt.normalize())
+        if limits.equity_based:
+            batch = {
+                "basis": "current_usdt_equity",
+                "gross_multiple": 2.0,
+                "symbol_fraction": 0.15,
+                "daily_loss_fraction": 0.10,
+                "max_leverage": 15,
+                "allocation": "proportional",
+            }
+        payload["batch_order_budget"] = batch
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode("utf-8")).hexdigest()
     # `payload_version` is deliberately NOT part of what is hashed.  Inside, it would move the digest the
     # moment it was introduced - which is the exact failure it exists to make legible (2026-09-07).

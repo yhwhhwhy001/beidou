@@ -110,6 +110,11 @@ class BinanceUsdmVenue:
         self._client = client
         self._rules: dict[str, InstrumentRules] = {}
         self._rules_at = 0.0
+        self.require_liquidation_price = False
+
+    @property
+    def rest_client(self) -> BinanceRestClient:
+        return self._client
 
     async def aclose(self) -> None:
         await self._client.aclose()
@@ -185,6 +190,11 @@ class BinanceUsdmVenue:
         for row in payload:
             position = parse_position(row)
             if position is not None:
+                # Only positionRisk supplies this field. Zero is a valid cross-margin response.
+                if self.require_liquidation_price and (
+                    isinstance(row.get("liquidationPrice"), bool) or required_number(row, "liquidationPrice") < 0
+                ):
+                    raise VenueError("invalid liquidationPrice")
                 if position.symbol in result:
                     raise VenueError("duplicate open position")
                 result[position.symbol] = position
@@ -214,6 +224,12 @@ class BinanceUsdmVenue:
             for name, row in zip(symbols, payload, strict=True)
             if _float(row.get("leverage"), math.nan) != 0
         }
+
+    async def batch_entry_capacity(self, count: int) -> bool:
+        return await self._client.batch_entry_capacity(count)
+
+    def entry_capacity(self, count: int) -> bool:
+        return self._client.entry_capacity(count)
 
     async def has_open_algo_orders(self) -> bool:
         payload = await self._client.get("/fapi/v1/openAlgoOrders", signed=True)
@@ -283,6 +299,8 @@ class BinanceUsdmVenue:
     async def open_orders(self, symbol: str | None = None) -> list[OrderAck]:
         params = {"symbol": symbol} if symbol else {}
         payload = await self._client.get("/fapi/v1/openOrders", params, signed=True)
+        if not isinstance(payload, list) or any(not isinstance(row, dict) for row in payload):
+            raise VenueError("openOrders did not return a list of orders")
         return [parse_order_ack(row) for row in payload]
 
     async def income(self, start_ms: int, end_ms: int) -> list[dict[str, Any]]:

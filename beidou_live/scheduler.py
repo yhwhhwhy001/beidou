@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections.abc import Awaitable, Callable
 
 
 class SystemClock:
@@ -27,7 +28,14 @@ def next_close_ms(now_ms: int, interval_ms: int) -> int:
     return bar_open_ms(now_ms, interval_ms) + interval_ms
 
 
-async def wait_for_bar_close(clock: object, interval_ms: int, grace_seconds: float = 5.0) -> int:
+async def wait_for_bar_close(
+    clock: object,
+    interval_ms: int,
+    grace_seconds: float = 5.0,
+    *,
+    check: Callable[[], Awaitable[None]] | None = None,
+    stopping: Callable[[], bool] | None = None,
+) -> int:
     """Sleep until the current bar closes (+grace).  Returns that bar's open time (the bar that just closed)."""
     now = clock.now_ms()  # type: ignore[attr-defined]
     target = next_close_ms(now, interval_ms) + int(grace_seconds * 1000)
@@ -37,6 +45,10 @@ async def wait_for_bar_close(clock: object, interval_ms: int, grace_seconds: flo
         if remaining <= 0:
             break
         await clock.sleep(min(remaining, 60.0))  # type: ignore[attr-defined]
+        if stopping is not None and stopping():
+            break
+        if check is not None:
+            await check()
     return target - int(grace_seconds * 1000) - interval_ms
 
 

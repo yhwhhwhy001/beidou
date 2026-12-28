@@ -81,18 +81,38 @@ def test_the_hourly_check_pages_mainnet_under_its_own_name(tmp_path: Path, webho
     assert received == ["【实盘】北斗巡检失败（mainnet-status）：心跳已过期"]
 
 
-def test_the_hourly_check_reads_mainnet_only_once_its_plist_is_installed() -> None:
-    lines = [line.strip() for line in CHECK.read_text(encoding="utf-8").splitlines()]
-    gate = lines.index('if [ -f "$HOME/Library/LaunchAgents/com.beidou.live-mainnet.plist" ]; then')
-    block = lines[gate : lines.index("fi", gate)]
-    assert block[1:6] == [
-        "PROFILE=config/live.mainnet.yaml",
-        "PREFIX=mainnet-",
-        "NOTIFY_LABEL=实盘",
-        "loop_checks",
-        "check_report",
-    ]
-    assert block[6:] == ["PROFILE=", "PREFIX=", "NOTIFY_LABEL="], "the checks after it read demo again"
+@pytest.mark.parametrize("installed", [False, True])
+@pytest.mark.parametrize("equity", [False, True])
+def test_the_hourly_check_reads_mainnet_only_once_its_plist_is_installed(tmp_path, installed, equity):
+    import subprocess
+
+    shell = CHECK.read_text(encoding="utf-8")
+    start = shell.index('if [ -f "$HOME/Library/LaunchAgents/com.beidou.live-mainnet.plist" ]; then')
+    block = shell[start : shell.index("\nfi\n", start) + 3]
+    plist = tmp_path / "Library/LaunchAgents/com.beidou.live-mainnet.plist"
+    if installed:
+        plist.parent.mkdir(parents=True)
+        plist.touch()
+    name = "config/live.mainnet.equity.yaml" if equity else "config/live.mainnet.yaml"
+    program = (
+        """set -eu
+HOME="$PWD"
+PROFILE= PREFIX= NOTIFY_LABEL=
+loop_checks() { echo "loop $PROFILE $PREFIX $NOTIFY_LABEL"; }
+check_report() { echo "report $PROFILE $PREFIX $NOTIFY_LABEL"; }
+"""
+        + block
+        + '\ntest -z "$PROFILE$PREFIX$NOTIFY_LABEL"'
+    )
+    env = {"PATH": "/bin:/usr/bin"}
+    if equity:
+        env["BEIDOU_MAINNET_RESIDENT_PRINCIPAL_USDT"] = "100"
+    result = subprocess.run(
+        ["/bin/bash", "-c", program], cwd=tmp_path, env=env, text=True, capture_output=True, check=True
+    )
+    assert result.stdout.splitlines() == (
+        [f"{op} {name} mainnet- 实盘" for op in ("loop", "report")] if installed else []
+    )
 
 
 def test_the_nightly_job_keeps_mainnet_copies_apart() -> None:

@@ -308,6 +308,47 @@ async def test_each_add_checks_gross_again_after_the_previous_fill(pilot: LiveEn
     assert pilot.store.load().mainnet_order_intent == {}
 
 
+@pytest.mark.parametrize("dry_run", [False, True])
+@pytest.mark.parametrize("case", ["lost_buy", "lost_sell", "missing", "two_sides", "single_signal", "invalid"])
+async def test_flat_side_minimum_preserves_target_directions(pilot: LiveEngine, dry_run: bool, case: str) -> None:
+    limits = replace(LIMITS, planned_gross_usdt=Decimal(3400), allocation="side_minimum", leverage=10)
+    pilot.config = replace(pilot.config, mainnet_limits=limits)
+    await pilot.startup()
+    pilot.config = replace(pilot.config, dry_run=dry_run)
+    a, b = pilot.managed_symbols()[:2]
+    buy = _order(pilot, a)
+    sell = replace(_order(pilot, b), side=Side.SELL)
+    targets = {a: 0.1, b: -0.1}
+    orders = [buy, sell] if case == "two_sides" else [sell] if case == "lost_buy" else [buy]
+    if case == "single_signal":
+        targets[b] = 0
+    if case == "invalid":
+        targets[b] = float("nan")
+    record: dict = {"orders": [], "positions_before": {}, "targets": targets}
+    if case == "missing":
+        del record["targets"]
+    await pilot._execute_budgeted_batch(orders, record, bar_open_ms=1, decision_closes={})
+    expected = len(orders) if case in {"two_sides", "single_signal"} else 0
+    assert len(record["orders"]) == expected
+    assert len(pilot.venue.submissions) == (0 if dry_run else expected)
+    if not expected:
+        assert record["batch_budget"]["blocking_reason"] == "MAINNET_ENTRY_DIRECTION_MISMATCH"
+        assert record["batch_budget"]["planned_add_usdt"] == record["batch_budget"]["projected_gross_usdt"] == 0
+        assert record["skipped"] == [{"symbol": orders[0].symbol, "reason": "MAINNET_ENTRY_DIRECTION_MISMATCH"}]
+        assert not pilot.store.load().mainnet_order_intent
+
+
+async def test_side_minimum_never_filters_a_reduce_only_exit(pilot: LiveEngine) -> None:
+    limits = replace(LIMITS, planned_gross_usdt=Decimal(3400), allocation="side_minimum")
+    pilot.config = replace(pilot.config, mainnet_limits=limits)
+    await pilot.startup()
+    a = pilot.managed_symbols()[0]
+    pilot.venue._fill(a, float(pilot.rules[a].step_size), pilot.venue.prices[a])
+    close = _order(pilot, a, reduce_only=True)
+    await _execute(pilot, close)
+    assert pilot.venue.submissions == [close.client_order_id]
+
+
 async def test_batch_budget_rounds_and_sizes_all_adds_before_submitting(pilot: LiveEngine) -> None:
     await pilot.startup()
     orders = [_order(pilot, symbol) for symbol in pilot.managed_symbols()[:2]]
@@ -646,6 +687,64 @@ async def test_attended_final_readback_refuses_ordinary_open_orders(pilot: LiveE
 def test_approved_pilot_budget_is_an_upper_bound(fields: dict, cap: float, error: str) -> None:
     with pytest.raises(ValueError, match=error):
         replace(LIMITS, **fields).check_pilot_budget(cap)
+
+
+@pytest.mark.parametrize("tier", [1, 5, 6, 8, 10])
+def test_budgeted_pilot_tiers_only(tier: int) -> None:
+    trial = replace(LIMITS, planned_gross_usdt=Decimal(3400), leverage=tier)
+    trial.check_pilot_budget(20000)
+    with pytest.raises(ValueError, match="leverage"):
+        replace(trial, leverage=11).check_pilot_budget(20000)
+    with pytest.raises(ValueError, match="leverage"):
+        replace(trial, planned_gross_usdt=None, leverage=6).check_pilot_budget(20000)
+
+
+async def test_ten_is_a_ceiling_and_lower_venue_brackets_still_win(
+    pilot: LiveEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    limits = replace(LIMITS, planned_gross_usdt=Decimal(3400), leverage=10)
+    pilot.config = replace(pilot.config, leverage_mode="by_vol", mainnet_limits=limits)
+    snap = await pilot.startup()
+    symbols = pilot.managed_symbols()
+
+    async def brackets(day: str) -> dict:
+        return {symbols[0]: [(100000.0, 3)]}
+
+    monkeypatch.setattr(pilot, "_bracket_tables", brackets)
+    targets = SimpleNamespace(asset_vol=dict.fromkeys(symbols, 0.001))
+    row = await pilot._retier_leverage(targets, {}, snap)
+    assert max(row["ideal"].values()) == 10
+    assert row["set"][symbols[0]] == 3
+    assert row["set"][symbols[1]] == 10
+    assert max(pilot.venue.leverage.values()) == 10
+    assert not pilot._mainnet_leverage_agrees(symbols[1], {symbols[1]: 11})
+    assert not pilot.venue.submissions
+
+
+async def test_budgeted_book_blocks_all_adds_on_partial_tier_drift_but_allows_exit(pilot: LiveEngine) -> None:
+    pilot.config = replace(pilot.config, mainnet_limits=replace(LIMITS, planned_gross_usdt=Decimal(3400), leverage=10))
+    await pilot.startup()
+    a, b, c = pilot.managed_symbols()[:3]
+    pilot.venue.leverage[c] = 11
+    pilot.venue._fill(b, float(pilot.rules[b].step_size), pilot.venue.prices[b])
+    close = _order(pilot, b, reduce_only=True)
+    with pytest.raises(MainnetExecutionBlocked, match="MAINNET_LEVERAGE_READBACK"):
+        await _execute(pilot, _order(pilot, a), close)
+    assert pilot.venue.submissions == [close.client_order_id]
+
+
+async def test_bad_tier_ack_clears_previous_confirmation(pilot: LiveEngine, monkeypatch: pytest.MonkeyPatch) -> None:
+    await pilot.startup()
+    symbol = pilot.managed_symbols()[0]
+
+    async def wrong_ack(symbol: str, leverage: int) -> int:
+        return 11
+
+    monkeypatch.setattr(pilot.venue, "set_leverage", wrong_ack)
+    sent, refused = await pilot._push_leverage({symbol: 10}, reassert=True)
+    assert not sent and symbol in refused
+    assert symbol not in pilot.state.leverage_set
+    assert not pilot.venue.submissions
 
 
 async def test_mainnet_flatten_stops_after_lost_receipt_and_recovers_above_cap(pilot: LiveEngine) -> None:
