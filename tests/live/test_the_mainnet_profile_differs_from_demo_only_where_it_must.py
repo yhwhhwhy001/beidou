@@ -88,7 +88,7 @@ def _differences(left: Any, right: Any, at: str = "") -> set[str]:
 def test_the_profiles_differ_in_exactly_these_keys() -> None:
     demo, mainnet = _flat(DEMO), _flat(MAINNET)
     assert demo["venue.multi_assets_margin"] is mainnet["venue.multi_assets_margin"] is False
-    assert demo.pop("portfolio.leverage_daily_changes") == 5
+    assert demo.pop("portfolio.leverage_daily_changes") == 10
     assert demo["portfolio.leverage_hysteresis"] == 24
     assert demo.keys() == mainnet.keys()
     assert {key for key in demo if demo[key] != mainnet[key]} == set(MAINNET_ONLY)

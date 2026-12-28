@@ -211,6 +211,7 @@ SHIPPED_USDT_CAP = "e32f3856ac1e359295272aee491bd1def4bdefbf111aaaaa40936dd8df82
 SHIPPED_FLOW_RETIRED = "0a82ff40868dab5a249627154e06cd2ddc97f582d14b9cc1357ce1adda4e29a7"
 
 #: v13 changes Demo execution. The new construction starts a separate observation window.
+SHIPPED_TEN_DAILY_TIERS = "de8701330c0edaa1ab868532cb5208719119c22b5f78a046926941b6818004e1"
 SHIPPED_DAILY_TIERS = "79d4e9ba7ddd9088ec969a488c12b1b22a1a43ce8aca04951b99c6cc41e67a95"
 
 #: What `strategy_weights` held from 2026-09-03 until flow's retirement: tsmom at 1.0 and flow at its book's 1/3.
@@ -253,7 +254,8 @@ def test_the_shipped_construction_is_the_new_book_and_says_so() -> None:
     from tests.live.helpers_construction import live_config_for_profile
 
     digest = construction_fingerprint(live_config_for_profile())["digest"]
-    assert digest == SHIPPED_DAILY_TIERS, digest
+    assert digest == SHIPPED_TEN_DAILY_TIERS, digest
+    assert canonical_construction(SHIPPED_DAILY_TIERS) == SHIPPED_DAILY_TIERS != digest
     assert canonical_construction(digest) == digest
     assert canonical_construction(digest) not in (
         SHIPPED_FLOW_RETIRED,
@@ -278,7 +280,7 @@ def _before_daily_tiers() -> dict:
 
     out = construction_fingerprint(live_config_for_profile())
     assert out["payload_version"] == 13
-    assert out["leverage"].pop("daily_changes") == 5
+    assert out["leverage"].pop("daily_changes") == 10
     assert out["leverage"]["hysteresis"] == 24
     out["leverage"]["hysteresis"] = 168
     return {key: value for key, value in out.items() if key not in ("digest", "payload_version")}
@@ -294,6 +296,8 @@ def test_daily_tiers_only_change_demo_leverage_and_legacy_settings_reproduce_the
 
     rebuilt = hashlib.sha256(json.dumps(_before_daily_tiers(), sort_keys=True, default=str).encode()).hexdigest()
     assert rebuilt == SHIPPED_FLOW_RETIRED
+    previous = replace(live_config_for_profile(), leverage_daily_changes=5)
+    assert construction_fingerprint(previous)["digest"] == SHIPPED_DAILY_TIERS
     old = replace(live_config_for_profile(), leverage_daily_changes=0, leverage_hysteresis=168)
     assert construction_fingerprint(old)["digest"] == SHIPPED_FLOW_RETIRED
 
