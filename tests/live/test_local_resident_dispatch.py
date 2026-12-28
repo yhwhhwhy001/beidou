@@ -1,9 +1,50 @@
 import json
 import os
 import runpy
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+
+dispatch = runpy.run_path(str(Path(__file__).resolve().parents[2] / "deploy/resident_ops.py"))["dispatch"]
+SYMBOL = "巡检风险限制 MAINNET_SYMBOL_LIMIT"
+
+
+def test_symbol_limit_flapping_keeps_the_original_deadline():
+    start = datetime.now(UTC)
+    previous = {}
+    notices = []
+    for seconds, problems in [(0, [SYMBOL]), (60, []), (120, []), (180, [SYMBOL]), (1799, [SYMBOL]), (1800, [SYMBOL])]:
+        result = dispatch(
+            problems, previous, start + timedelta(seconds=seconds), lambda text: notices.append(text) or True
+        )
+        assert result["sent"] == (seconds in (0, 1800))
+        previous = json.loads(json.dumps({"problems": problems, **result}))
+    assert len(notices) == 2
+    assert all("单币" in text and "MAINNET_SYMBOL_LIMIT" in text for text in notices)
+
+
+@pytest.mark.parametrize(
+    "urgent", ["实盘进程已退出或未运行", "保护单变更尚未确认", "巡检风险限制 MAINNET_DAILY_LOSS_LIMIT"]
+)
+def test_urgent_findings_still_page_and_rearm_immediately(urgent):
+    now = datetime.now(UTC)
+    previous = {"problems": [SYMBOL], "next": now.timestamp() + 1600, "sent": False}
+    for problems in ([SYMBOL, urgent], [], [SYMBOL, urgent]):
+        result = dispatch(problems, previous, now, lambda text: urgent in text)
+        assert result["sent"] == bool(problems)
+        previous = {"problems": problems, **result}
+
+
+@pytest.mark.parametrize("deadline", [0, None, "bad", float("inf"), 1801])
+def test_bad_receipt_or_failed_delivery_cannot_silence_a_retry(deadline):
+    now = datetime.now(UTC)
+    if isinstance(deadline, int):
+        deadline += now.timestamp()
+    previous = {"problems": [SYMBOL], "next": deadline}
+    failed = dispatch([SYMBOL], previous, now, lambda text: False)
+    assert not failed["sent"] and not failed["next"]
+    assert dispatch([SYMBOL], {"problems": [SYMBOL], **failed}, now, lambda text: True)["sent"]
 
 
 @pytest.mark.parametrize("case", ["stopped", "clean", "host_down", "hash_error", "pause"])

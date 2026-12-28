@@ -26,6 +26,12 @@ REPORTS = ".beidou/reports-mainnet"
 LOOP = "com.beidou.live-mainnet"
 JOBS = {"watch": "com.beidou.mainnet-check", "daily": "com.beidou.mainnet-daily"}
 ROOT = Path(__file__).resolve().parents[1]
+RISK_LABELS = {
+    code: "巡检风险限制 " + code
+    for code in ("MAINNET_DAILY_LOSS_LIMIT", "MAINNET_SYMBOL_LIMIT", "RESIDENT_APPROVAL_ENDING")
+}
+SYMBOL_LIMIT = RISK_LABELS["MAINNET_SYMBOL_LIMIT"]
+REMINDER_SECONDS = 1800
 
 
 def read(path):
@@ -143,8 +149,7 @@ def issues(folder, running, now, identity):
         problems.append("分钟巡检版本不符")
     if sample.get("risk"):
         code = sample["risk"]
-        known = {"MAINNET_DAILY_LOSS_LIMIT", "MAINNET_SYMBOL_LIMIT", "RESIDENT_APPROVAL_ENDING"}
-        problems.append("巡检风险限制 " + (code if code in known else "请核对本机风险记录"))
+        problems.append(RISK_LABELS.get(code, "巡检风险限制 请核对本机风险记录"))
     count = sample.get("positions")
     # Compare only a completed snapshot, never a transient mid-batch journal.
     stable = not book_path.exists() or book_path.stat().st_mtime * 1000 <= sample["checked_ms"]
@@ -238,13 +243,26 @@ def launch_jobs():
 
 
 def dispatch(problems, previous, now, sender):
+    # Mark prices can cross the single-symbol limit back and forth every minute.
+    # Carry only that standalone receipt through clean checks. Never extend its
+    # deadline on a duplicate or apply it to a changed or escalated finding.
+    timestamp = now.timestamp()
+    last = previous.get("problems")
+    deadline = previous.get("next") if last else previous.get("symbol_limit_next")
+    valid = isinstance(deadline, (int, float)) and timestamp < deadline <= timestamp + REMINDER_SECONDS
+    symbol_receipt = valid and last in ([], [SYMBOL_LIMIT])
     if not problems:
+        if symbol_receipt:
+            return {"sent": False, "next": 0, "symbol_limit_next": deadline}
         return {"sent": False, "next": 0}
-    if previous.get("problems") == problems and 0 < previous.get("next", 0) - now.timestamp() <= 1800:
-        return {"sent": False, "next": previous["next"]}
-    text = "；".join(problems)
-    delivered = sender("北斗实盘巡检提醒。" + text + "。请核对币安持仓、普通单和条件单。停机不会自动平仓。")
-    return {"sent": bool(delivered), "next": now.timestamp() + 1800 if delivered else 0}
+    if (valid and last == problems) or (symbol_receipt and problems == [SYMBOL_LIMIT]):
+        return {"sent": False, "next": deadline}
+    if problems == [SYMBOL_LIMIT]:
+        text = "单币敞口超过权益的 15%（MAINNET_SYMBOL_LIMIT）。超限时限制增仓，允许减仓和退出。请核对持仓和保护单。"
+    else:
+        text = "；".join(problems) + "。请核对币安持仓、普通单和条件单。停机不会自动平仓。"
+    delivered = sender("北斗实盘巡检提醒。" + text)
+    return {"sent": bool(delivered), "next": timestamp + REMINDER_SECONDS if delivered else 0}
 
 
 def send_lark(text):
