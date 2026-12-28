@@ -222,7 +222,8 @@ class Shortlist:
 
 def shortlist_size(profile: Mapping[str, Any], config: UniverseConfig) -> int:
     """`LivePool`'s shortlist, read as `beidou_live.config.build_pool` reads it: ``pool.candidates`` or 3 x top_n."""
-    return int((profile.get("pool") or {}).get("candidates", 0)) or 3 * config.top_n
+    size = (profile.get("pool") or {}).get("candidates", 0)
+    return 2**31 - 1 if size == "all" else int(size) or 3 * config.top_n
 
 
 def gate_key(profile: Mapping[str, Any], base: pd.DataFrame) -> dict[str, str]:

@@ -12,9 +12,11 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import io
 import json
 import logging
+import math
 import os
 import signal
 import subprocess
@@ -43,6 +45,7 @@ from beidou_cli import live, report
 from beidou_data.alignment import read_spot_verification
 from beidou_data.binance_public import DEFAULT_BASE_URL, PublicClient
 from beidou_data.store import MetricsStore, interval_ms
+from beidou_exchange.binance_usdm.venue import BinanceUsdmVenue
 from beidou_exchange.guard import MAINNET_HOSTS, GuardError, MainnetRelease, mainnet_refusal
 from beidou_governance.policy import policy_digest
 from beidou_governance.promote import pending_registry_change
@@ -74,6 +77,7 @@ from beidou_live.demo_recovery import DemoReconciliationRequired
 from beidou_live.engine import (
     AccountGate,
     BreakerTripped,
+    LiveConfig,
     LiveEngine,
     StopRequested,
     construction_fingerprint,
@@ -90,10 +94,12 @@ from beidou_live.inputs import required_history
 from beidou_live.lock import APP_SUPPORT, LockBusy, SingleInstanceLock, account_lock_path
 from beidou_live.mainnet_approval import ApprovalAlreadyConsumed, MainnetApproval, approval_fingerprint
 from beidou_live.mainnet_execution import PLANNED_GROSS_ENV, MainnetExecutionBlocked, MainnetLimits
+from beidou_live.mainnet_protection import MainnetProtectedEngine, ProtectionPolicy
 from beidou_live.paper import PaperVenue, paper_wallet_check
 from beidou_live.ports import Venue
 from beidou_live.probe import probes_from_registry
 from beidou_live.reconciler import take_snapshot
+from beidou_live.resident import ResidentLaunch, ResidentProtectedEngine, resident_budget
 from beidou_live.risk_budget import RiskBudgetParams
 from beidou_live.scheduler import SystemClock
 from beidou_live.staleness import RULES, rules_binding
@@ -292,6 +298,31 @@ def venue_release(profile_path: str, payload: dict[str, Any], *, flag: bool) -> 
     return mainnet_release(payload, profile_path, flag=flag)
 
 
+def _native_protection_policy(payload: dict[str, Any]) -> ProtectionPolicy | None:
+    try:
+        return ProtectionPolicy.from_profile(payload)
+    except (TypeError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
+
+
+def _execution_engine(
+    config: LiveConfig, *, protection: ProtectionPolicy | None, venue: Venue, **kwargs: Any
+) -> LiveEngine:
+    if protection is None:
+        if config.mainnet_limits and config.mainnet_limits.continuous:
+            raise GuardError("continuous mainnet execution requires native protection")
+        return LiveEngine(config, venue=venue, **kwargs)
+    if not isinstance(venue, BinanceUsdmVenue):
+        raise GuardError("native protection requires the bound Binance USD-M venue")
+    if config.mainnet_limits and config.mainnet_limits.continuous:
+        # A real transport must also carry a matching consumed resident approval.
+        return ResidentProtectedEngine(config, venue=venue, policy=protection, **kwargs)
+    release = venue.rest_client.mainnet_release
+    if not config.mainnet_attended and not (release and release.exit_only):
+        raise ValueError("protected execution needs an attended launch or an explicit continuous rehearsal budget")
+    return MainnetProtectedEngine(config, venue=venue, policy=protection, **kwargs)
+
+
 def refuse_second_instance(busy: LockBusy) -> tuple[int, str]:
     """Exit code and message for an instance that lost the lock.
 
@@ -321,6 +352,7 @@ def refuse_second_instance(busy: LockBusy) -> tuple[int, str]:
     help="required for a non-dry-run, non-paper loop: this sends real orders to the configured account",
 )
 @click.option("--mainnet", is_flag=True, help=MAINNET_OPTION_HELP)
+@click.option("--protected-resident", is_flag=True, help="separately approved protected mainnet loop")
 @click.option("--attended-pilot", is_flag=True, help="run one supervised mainnet cycle with the existing alert channel")
 @click.option("--approval-preview", is_flag=True, help="print the mainnet approval fingerprint without connecting")
 @click.option("--data-root", default=".beidou/data", show_default=True)
@@ -361,6 +393,7 @@ def live_run(
     attended_pilot: bool,
     data_root: str,
     verbose: bool,
+    protected_resident: bool = False,
     approval_preview: bool = False,
     stop_on_consumed_approval: bool = False,
 ) -> None:
@@ -389,8 +422,27 @@ def live_run(
     if mainnet and paper:
         raise click.ClickException("--mainnet and --paper together mean nothing: paper never reaches a venue")
     gate = account_gate(payload)
+    protection = _native_protection_policy(payload)
+    if protected_resident != ("resident" in payload):
+        raise click.ClickException("resident profile and --protected-resident must be used together")
+    if protected_resident and (
+        not protection
+        or not mainnet
+        or not armed
+        or gate is None
+        or attended_pilot
+        or paper
+        or dry_run
+        or immediate
+        or cycles is not None
+    ):
+        raise click.ClickException("protected resident needs exclusive armed mainnet mode with native protection")
+    if protection is not None and not (
+        gate is not None and mainnet and armed and (attended_pilot or protected_resident) and not (dry_run or paper)
+    ):
+        raise click.ClickException("native_protection requires an armed one-cycle mainnet attended pilot")
     budgeted = PLANNED_GROSS_ENV in os.environ
-    if budgeted and (gate is None or not (paper or attended_pilot)):
+    if budgeted and (gate is None or not (paper or attended_pilot or protected_resident)):
         raise click.ClickException(f"{PLANNED_GROSS_ENV} requires mainnet-profile Paper or --attended-pilot")
     if attended_pilot:
         if gate is None or not (armed and mainnet) or paper or dry_run or cycles != 1:
@@ -441,9 +493,18 @@ def live_run(
     store = StateStore(_paper_state_dir(payload, paper_dir)) if paper else build_store(payload, dry_run=dry_run)
     if gate is not None and (not dry_run or budgeted):
         try:
-            limits = MainnetLimits.from_env(paper_balance=paper_balance if paper else None)
+            if (
+                protected_resident
+                and isinstance(payload.get("resident"), dict)
+                and payload["resident"].get("risk") == "equity"
+            ):
+                limits = MainnetLimits.equity_from_env()
+            else:
+                limits = MainnetLimits.from_env(paper_balance=paper_balance if paper else None)
+            if protected_resident:
+                limits = resident_budget(payload, config, limits)
             if not paper or budgeted:
-                limits.check_pilot_budget(gate.max_equity_usdt())
+                limits.check_pilot_budget(None if limits.equity_based else gate.max_equity_usdt())
             config = replace(config, mainnet_limits=limits, mainnet_attended=attended_pilot)
         except (RuntimeError, ValueError) as exc:
             raise click.ClickException(str(exc)) from exc
@@ -471,12 +532,21 @@ def live_run(
         if not alerts.urls:
             raise click.ClickException("--attended-pilot requires the existing primary alert channel")
         deadman_url = ""
+    elif protected_resident:
+        if not alerts.url:
+            raise click.ClickException("protected resident requires a primary alert channel")
+        problems = mainnet_watch_problems(alerts.urls, deadman_url, personal=True)
+        if problems:
+            raise click.ClickException("invalid personal monitoring settings: " + "; ".join(problems))
     elif trades and account_gate(payload) is not None:
         # M7, operator's card 2026-10-19「作为硬门」: a mainnet loop does not start unwatched
         problems = mainnet_watch_problems(alerts.urls, deadman_url)
         if problems:
             raise click.ClickException("mainnet refuses to start unwatched: " + "; ".join(problems))
     approval = None
+    launch = None
+    daily = protected_resident and config.universe_refresh
+    pool_path = Path(payload.get("universe", "config/universe.yaml")) if daily else None
     if gate is not None and trades:
         approved_limits = config.mainnet_limits
         assert approved_limits is not None
@@ -495,24 +565,48 @@ def live_run(
             raise click.ClickException(refusal)
         try:
             key = env_secret(str(payload["venue"]["api_key_env"]))
+            equity_cap = None if approved_limits.equity_based else gate.max_equity_usdt()
+            selection_digest = ""
+            if pool_path:
+                loaded.append(pool_path)
+                selection_digest = hashlib.sha256(pool_path.read_bytes()).hexdigest()
+            bound = payload
+            if protected_resident:
+                bound = {
+                    **payload,
+                    "_resident_scope": [
+                        deadman_url,
+                        str(account_dir),
+                        str(Path(data_root).resolve()),
+                        selection_digest,
+                    ],
+                }
             fingerprint = approval_fingerprint(
-                profile=payload,
+                profile=bound,
                 paths=loaded,
                 universe=universe,
                 api_key=key,
                 limits=approved_limits,
-                equity_cap=gate.max_equity_usdt(),
-                mode="attended" if attended_pilot else "unattended",
+                equity_cap=equity_cap,
+                mode="protected-resident" if protected_resident else "attended" if attended_pilot else "unattended",
                 cycles=cycles,
             )
             if approval_preview:
                 click.echo(json.dumps({"approval_fingerprint": fingerprint, "universe": universe}))
                 return
             approval = MainnetApproval.read(release.signoff_path, fingerprint)
+            if protected_resident:
+                launch = ResidentLaunch(
+                    approval,
+                    APP_SUPPORT / "mainnet-approvals" / approval.id,
+                    hashlib.sha256(key.encode()).hexdigest(),
+                    equity_cap,
+                    selection_digest,
+                )
         except (KeyError, OSError, GuardError) as exc:
             raise click.ClickException(str(exc)) from exc
         release = replace(release, write_check=approval.check)
-        config = replace(config, universe_pinned=True)
+        config = replace(config, universe_pinned=not daily)
     market = build_market_data(payload)
     venue: Venue
     if paper:
@@ -525,8 +619,12 @@ def live_run(
     else:
         venue = build_venue(payload, (config.kill_switch_path, *config.kill_switch_paths), mainnet=release)
     pool = None
-    if trades and gate is None:
+    if trades and (gate is None or daily):
         pool = build_pool(payload, market)
+        if pool_path and (
+            not launch or not pool or hashlib.sha256(pool_path.read_bytes()).hexdigest() != launch.selection_digest
+        ):
+            raise click.ClickException("daily pool missing or changed since approval")
     # DL-L6: `launchctl unload` sends SIGTERM and SIGKILLs after ExitTimeOut (30s in the plist).
     # Without this the loop dies wherever it is, which during a cycle means orders sent and not yet
     # recorded.  Installed here rather than in the engine: signal handlers are process-global.
@@ -541,8 +639,9 @@ def live_run(
 
     async def main() -> int:
         try:
-            engine = LiveEngine(
+            engine = _execution_engine(
                 config,
+                protection=protection,
                 model=model,
                 market=market,
                 venue=venue,
@@ -566,6 +665,7 @@ def live_run(
                 runtime_build=runtime_source_digest(),
                 runtime_profile=runtime_profile_digest(payload, Path.cwd()),
                 deadman_url=deadman_url,
+                **({"launch": launch} if launch else {}),
             )
             leverage = config.leverage_mode if config.leverage_mode != "fixed" else str(config.leverage)
             click.echo(
@@ -708,8 +808,10 @@ def live_soak(state_dir: str, days: float, root: str, check: bool, require_execu
     if paper_state.exists():
         store = StateStore(state_dir)
         try:
+            state = store.load()
+            rows = store.read_jsonl(store.attribution_path)
             wallet_problem = paper_wallet_check(
-                paper_state, store.read_jsonl(store.attribution_path), store.load().last_income_ms
+                paper_state, rows, state.last_income_ms, funding_watermark=state.last_funding_ms
             )
         except (OSError, ValueError, KeyError, TypeError, StateUnreadable):
             wallet_problem = "Paper 钱包或归因账本读回不完整"
@@ -1134,9 +1236,14 @@ def live_verify(profile: str, paper: bool, tolerance: float, check: bool, data_r
 @click.option("--profile", default="config/live.demo.yaml", show_default=True)
 @click.option("--yes", is_flag=True, help="confirm closing every position with reduce-only market orders")
 @click.option("--reconcile-only", is_flag=True, help="check one pending mainnet order without submitting an order")
+@click.option(
+    "--rejected-stop-symbol", default="", help="reduce a single reconciled exposure after a confirmed stop rejection"
+)
 @click.option("--mainnet", is_flag=True, help=MAINNET_OPTION_HELP)
 @click.option("--data-root", default=".beidou/data", show_default=True)
-def live_flatten(profile: str, yes: bool, reconcile_only: bool, mainnet: bool, data_root: str) -> None:
+def live_flatten(
+    profile: str, yes: bool, reconcile_only: bool, mainnet: bool, data_root: str, rejected_stop_symbol: str = ""
+) -> None:
     """Close positions with reduce-only orders, or reconcile a pending mainnet order."""
     if reconcile_only and (not mainnet or yes):
         raise click.ClickException("--reconcile-only requires --mainnet and cannot be combined with --yes")
@@ -1145,6 +1252,11 @@ def live_flatten(profile: str, yes: bool, reconcile_only: bool, mainnet: bool, d
     _logging(False)
     payload = load_profile(profile)
     gate = account_gate(payload)
+    protection = _native_protection_policy(payload)
+    if protection is not None and (gate is None or not mainnet):
+        raise click.ClickException("native protection exit requires the explicit mainnet profile")
+    if rejected_stop_symbol and (protection is None or reconcile_only or not yes):
+        raise click.ClickException("--rejected-stop-symbol requires --yes and a native protection mainnet profile")
     release = replace(venue_release(profile, payload, flag=mainnet), exit_only=True)
     registry = Registry(1, "mean", 0.0, ())
     model = AlphaModel((), PortfolioParams(), "1h")
@@ -1184,8 +1296,9 @@ def live_flatten(profile: str, yes: bool, reconcile_only: bool, mainnet: bool, d
                     secondary_url=str(alert_config.get("webhook_url_2", "")),
                     label=alert_label(payload),
                 )
-                engine = LiveEngine(
+                engine = _execution_engine(
                     execution_config,
+                    protection=protection,
                     model=model,
                     market=build_market_data(payload),
                     venue=venue,
@@ -1197,6 +1310,11 @@ def live_flatten(profile: str, yes: bool, reconcile_only: bool, mainnet: bool, d
                 if reconcile_only:
                     recovered = await engine.reconcile_mainnet_order()
                     click.echo(json.dumps({"reconciled": recovered, "pending_order": False}))
+                elif rejected_stop_symbol:
+                    if not isinstance(engine, MainnetProtectedEngine):
+                        raise MainnetExecutionBlocked("single-symbol protection recovery has no bound engine")
+                    item = await engine.reduce_after_confirmed_stop_rejection(rejected_stop_symbol)
+                    click.echo(json.dumps(item.to_dict(), default=str))
                 else:
                     for item in await engine.flatten():
                         click.echo(json.dumps(item.to_dict(), default=str))
@@ -1376,6 +1494,21 @@ def _evidence_reports(registry: Registry) -> dict[str, Any]:
     return evidence
 
 
+def _report_budget(profile: Mapping[str, Any], store: StateStore, paper: bool) -> RiskBudgetParams:
+    """Use the reconciled initial principal for both equity-resident reports, never today's balance."""
+    budget = RiskBudgetParams.from_mapping(profile.get("risk_budget", {}) or {})
+    if paper or profile.get("resident") != {"risk": "equity", "selection": "daily"}:
+        return budget
+    state = store.load()
+    if state.venue_host != "fapi.binance.com" or not state.continuous_budget_digest:
+        return replace(budget, usdt_baseline=None)
+    try:
+        baseline = float(state.mainnet_pilot_principal or "")
+    except (TypeError, ValueError):
+        baseline = 0.0
+    return replace(budget, usdt_baseline=baseline if math.isfinite(baseline) and baseline > 0 else None)
+
+
 @report.command("daily")
 @click.option("--profile", default="config/live.demo.yaml", show_default=True)
 @click.option("--paper", is_flag=True, help="report on the paper-mode state directory")
@@ -1411,7 +1544,7 @@ def report_daily(
         chosen,
         expectations_from_evidence(_evidence_reports(registry)),
         probes_from_registry(registry),
-        RiskBudgetParams.from_mapping(payload.get("risk_budget", {}) or {}),
+        _report_budget(payload, store, paper),
         usdt_only=not expects_multi_assets(payload),
         dataset=asdict(registry_dataset_problems(registry, data_root, _interval(payload))),
         vol_target=portfolio_params(payload).vol_target,
@@ -1686,7 +1819,7 @@ def report_weekly(
         dataset=asdict(registry_dataset_problems(registry, data_root, _interval(payload))),
         source_lines=package_lines(Path.cwd()),
         source_lines_week_ago=_source_lines_days_before_head(7),
-        usdt_baseline=RiskBudgetParams.from_mapping(payload.get("risk_budget", {}) or {}).usdt_baseline,
+        usdt_baseline=_report_budget(payload, store, paper).usdt_baseline,
         data_root=data_root,  # D-049: the regime state, so the weekly reads M-010 and the decay rule as the daily does
     )
     # DL-K3: the week's validations, checked for the one ordering the protocol depends on and nothing

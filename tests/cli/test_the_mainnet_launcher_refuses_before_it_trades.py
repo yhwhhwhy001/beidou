@@ -88,3 +88,37 @@ def test_it_carries_no_bridge_and_the_demo_launcher_knows_nothing_of_it() -> Non
     assert not any("allow-unvalidated" in line or "BRIDGE" in line for line in code)
     demo = (ROOT / "deploy" / "run_live.sh").read_text(encoding="utf-8")
     assert "mainnet" not in demo.lower()
+
+
+def test_personal_agent_only_starts_protected_hourly_mode(repo: Path) -> None:
+    import plistlib
+
+    agent = plistlib.loads((ROOT / "deploy/com.beidou.live-mainnet.plist").read_bytes())
+    shell, script, *flags = agent["ProgramArguments"]
+    assert shell == "/bin/bash" and Path(script).name == LAUNCHER.name
+    assert flags == ["--protected-resident"]
+    assert not agent.get("KeepAlive"), "a consumed approval cannot authorize another run"
+    (repo / "governance" / "MAINNET_ENABLED").write_text("stub")
+    for extra in ([], ["--cycles", "1"], ["--immediate"], ["--profile", "other.yaml"]):
+        run = subprocess.run(
+            [shell, str(repo / "deploy" / LAUNCHER.name), *flags, *extra],
+            env={"PATH": "/bin:/usr/bin", **dict.fromkeys(NEEDED, "set")},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if extra:
+            assert run.returncode == 78 and "ARGS" not in run.stdout
+        else:
+            assert run.returncode == 0, run.stderr
+            assert run.stdout.split() == [
+                "ARGS",
+                "live",
+                "run",
+                "--profile",
+                "config/live.mainnet.yaml",
+                "--armed",
+                "--mainnet",
+                "--protected-resident",
+                "--stop-on-consumed-approval",
+            ]

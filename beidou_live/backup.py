@@ -1,14 +1,4 @@
-"""Nightly copies of the live record (operator ruling 2026-10-02, the 09-30 system audit's D8 option B).
-
-`.beidou/live` is the only out-of-sample evidence there is - the live period is the holdout (KILL-006) - and
-until 2026-10-02 nothing copied it (the audit's S3).  The operator chose option B for now and Time Machine
-once a disk is attached: a dated archive each night, the newest `BACKUP_KEEP` kept.  It guards against a
-wrong command or an overwrite, not against the disk it sits on; that is the Time Machine half.
-
-The copies stay on this machine and never inside the repository, which is public: `write_backup` refuses a
-destination inside the checkout it runs from.  Owner-only permissions, because the record carries the
-account's equity and positions.
-"""
+"""Owner-only offline backups outside the checkout. See docs/CONTINUOUS_EXECUTION.md for scope."""
 
 from __future__ import annotations
 
@@ -33,6 +23,9 @@ _RECORD_FILES = {
     "trades.jsonl",
     "attribution.jsonl",
     "mainnet-handoff.jsonl",
+    "stop-journal.json",
+    "resident-monitor.json",
+    "KILL_SWITCH",
 }
 _REQUIRED_FILES = {"state.json", "cycles.jsonl"}
 
@@ -48,13 +41,12 @@ class RestoreStage:
     pending_demo_orders: int
     pending_mainnet_order: bool
     unknown_trade_rows: int
+    pending_protection: bool
+    stop_latched: bool
 
 
 def write_backup(source: Path, target: Path, keep: int = BACKUP_KEEP, *, now: datetime | None = None) -> Path:
-    """Archive ``source`` into ``target`` as ``live-<UTC stamp>.tar.gz``; keep the newest ``keep``; return the path.
-
-    Written under a hidden name and renamed, so an interrupted night leaves no archive that looks whole.
-    """
+    """Publish a timestamped archive by atomic rename, keeping the newest copies."""
     if keep < 1:
         raise BackupRefused(f"keep must be at least 1, not {keep}")
     if target.resolve().is_relative_to(REPOSITORY):
@@ -73,7 +65,8 @@ def write_backup(source: Path, target: Path, keep: int = BACKUP_KEEP, *, now: da
             os.fdopen(os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as raw,
             tarfile.open(fileobj=raw, mode="w:gz") as archive,
         ):
-            archive.add(source, arcname="live")
+            # A process lock is never portable. Keep all other unknown files visible to restore validation.
+            archive.add(source, arcname="live", filter=lambda item: None if item.name == "live/.writer.lock" else item)
         after = {
             file.name: (file.stat().st_size, file.stat().st_mtime_ns) for file in source.iterdir() if file.is_file()
         }
@@ -126,6 +119,44 @@ def stage_restore(archive_path: Path, parent: Path) -> RestoreStage:
             for key, intent in state.demo_order_intents.items()
         ):
             raise BackupRefused("archive has an invalid Demo order-intent identifier")
+        monitor = directory / "resident-monitor.json"
+        if monitor.exists():
+            # A monitor is historical evidence only. Never use it to clear a lock or infer liveness.
+            sample = json.loads(monitor.read_bytes())
+            if (
+                not state.continuous_budget_digest
+                or sample.get("phase") not in ("MONITORING", "ERROR")
+                or type(sample.get("checked_ms")) is not int
+                or sample["checked_ms"] <= 0
+                or (sample["phase"] == "ERROR" and not state.mainnet_pilot_stop)
+            ):
+                raise BackupRefused("invalid or inconsistent resident monitor")
+        protection = directory / "stop-journal.json"
+        pending = False
+        if protection.exists():
+            journal = json.loads(protection.read_bytes())
+            for phase in ("before", "after"):
+                rows = journal.get(phase)
+                if (
+                    not isinstance(rows, list)
+                    or any(
+                        not isinstance(r, dict)
+                        or not all(
+                            isinstance(r.get(k), str) and r[k] for k in ("symbol", "side", "trigger", "client_id")
+                        )
+                        or r["side"] not in ("SELL", "BUY")
+                        or not r["client_id"].startswith("bdsl-")
+                        or not 0 < float(r["trigger"]) < float("inf")
+                        for r in rows
+                    )
+                    or any(len({r[k] for r in rows}) != len(rows) for k in ("symbol", "client_id"))
+                ):
+                    raise BackupRefused("invalid protection journal")
+            pending = journal["before"] != journal["after"]
+        elif (state.venue_host == "continuous.invalid" or state.continuous_budget_digest is not None) and ledgers.get(
+            "trades.jsonl"
+        ):
+            raise BackupRefused("no protection journal for a traded continuous rehearsal")
         result = RestoreStage(
             directory,
             {name: len(rows) for name, rows in ledgers.items()},
@@ -136,6 +167,13 @@ def stage_restore(archive_path: Path, parent: Path) -> RestoreStage:
                 for name, rows in ledgers.items()
                 if name.endswith("trades.jsonl")
                 for row in rows
+            ),
+            pending,
+            bool(
+                state.mainnet_pilot_stop
+                or state.continuous_freeze
+                or (state.mainnet_pilot_day_stop and state.mainnet_pilot_day_stop == state.day)
+                or (directory / "KILL_SWITCH").exists()
             ),
         )
         complete = True

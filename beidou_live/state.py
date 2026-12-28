@@ -98,6 +98,8 @@ class LiveState:
     mainnet_pilot_started_ms: int | None = None
     pending_pool_leverage: list[str] = field(default_factory=list)
     demo_order_intents: dict[str, dict[str, Any]] = field(default_factory=dict)
+    continuous_freeze: str | None = None
+    continuous_budget_digest: str | None = None
     mainnet_pilot_stop: str | None = None
     mainnet_pilot_day_stop: str | None = None
     restarted_at: str | None = None
@@ -178,6 +180,12 @@ class StateStore:
             value = payload.get(name, [])
             if not isinstance(value, list) or not all(isinstance(symbol, str) for symbol in value):
                 raise TypeError(f"invalid {name}")
+        if (state.venue_host == "continuous.invalid" or state.continuous_budget_digest is not None) and (
+            "continuous_freeze" not in payload
+            or state.continuous_freeze
+            not in (None, "PAPER_PROFIT_CAP_FREEZE", "PAPER_STOP_FILLED_FREEZE", "PAPER_TOTAL_LOSS_FREEZE")
+        ):
+            raise TypeError("invalid continuous freeze journal")
         history = any(p.exists() for p in (self.cycles_path, self.trades_path, self.attribution_path))
         if history and state.last_income_ms is None:
             raise TypeError("trading history exists but the income watermark is missing")

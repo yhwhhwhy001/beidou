@@ -160,3 +160,11 @@ async def test_unknown_standing_does_not_send_unbudgeted_retries(august_panel: P
     assert not row["leverage_tiers"]["sent"]
     assert "SOLUSDT" not in row["leverage_tiers"]["set"]
     assert engine.state.leverage_changes_used == 1
+
+
+@pytest.mark.parametrize(("used", "allowed"), [(0, 10), (5, 5), (9, 1), (10, 0)])
+def test_ten_daily_changes_do_not_reset_prior_usage(used: int, allowed: int) -> None:
+    budget = live_config_for_profile().leverage_daily_changes
+    before = dict.fromkeys([f"asset{i}" for i in range(15)], 5)
+    plan = _plan(dict.fromkeys(before, 0.3), standing=before, change_budget=budget - used)
+    assert sum(plan.wanted[s] != old for s, old in before.items()) == allowed

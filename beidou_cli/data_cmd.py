@@ -1051,3 +1051,11 @@ def pool_lag(root: str, day: str | None, alert_days: int, check: bool) -> None:
 
 
 __all__ = ["data_repair", "data_status", "data_sync", "pool_advance", "pool_history", "pool_lag", "pool_refresh"]
+
+
+@data.command("sync-mainnet-market")
+def sync_mainnet_market() -> None:
+    """Refresh the separate USDT perpetual archive and publish a complete daily ranking."""
+    from beidou_data.mainnet_sync import run_sync
+
+    run_sync()

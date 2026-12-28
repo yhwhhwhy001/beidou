@@ -22,6 +22,7 @@ import pandas as pd
 
 from beidou_data.store import KlineStore
 from beidou_data.store import interval_ms as bar_ms_of  # `interval_ms` is a parameter name in this module
+from beidou_live.attribution import verified_order_fees
 from beidou_live.composition import impact_model
 from beidou_live.report_common import DAY_MS, LIQUIDITY_WINDOW_BARS, _cycles, _day_of, _fmt_num, _parsed
 from beidou_live.risk_budget import (
@@ -474,7 +475,7 @@ def per_order_tca(
     2023-05-16 to 2024-03-30; none at all for AKEUSDT or ENAUSDT).  `bookDepth` runs to date, but it is
     mainnet's book.
 
-    **The fee is listed apart**, as booked: the commission over the fill's notional.  An attribution
+    **The fee is listed apart**, as booked: the commission over the fill's notional.  When available, match individual USDT commissions to independent trade IDs and check the full order quantity. For older records an attribution
     row carries `state.last_bar_ms` - the bar of the cycle BEFORE the one that read the income, which
     is the cycle that placed the fills the commission came from - so (bar, symbol) keys a fill to its
     commission, and only a key with one row on each side is read.  A `live flatten` fill has no bar, so
@@ -513,7 +514,15 @@ def _tca(
     decided = _decision_bars(rows)
     latest = int(rows[-1].get("bar_open_ms") or 0) if rows else 0
     since = latest - params.slippage_window_days * DAY_MS
-    fees, mixed = _booked_fees(store.read_jsonl(store.attribution_path), trades)
+    records = store.read_jsonl(store.attribution_path)
+    receipts = verified_order_fees(records, trades)
+    fees, mixed = _booked_fees(records, trades)
+    # Exact costs from a different decision bar can share an income window with other orders.
+    # Never count the same commission again via the legacy per-bar fallback.
+    reserved = {
+        (record.get("bar_open_ms"), part["symbol"]) for record in records for part in record.get("order_fees", [])
+    }
+    matched = 0
     placed = Counter((row.get("bar_open_ms"), str(row.get("symbol") or "")) for row in trades)
     bar_ms = bar_ms_of(interval)
     archive: dict[str, dict[str, np.ndarray] | str] = {}
@@ -546,7 +555,18 @@ def _tca(
             "late_seconds": trade.get("late_seconds"),
         }
         paid_rows = fees.get((bar, symbol), [])
-        if len(paid_rows) == 1 and placed[(bar, symbol)] == 1 and (bar, symbol) not in mixed:
+        order_key = symbol, str(trade.get("order_id"))
+        if order_key in receipts:
+            receipt = receipts[order_key]
+            if receipt is not None:
+                reading["fee"] = receipt / reading["notional"] * 10000.0
+                matched += 1
+        elif (
+            (bar, symbol) not in reserved
+            and len(paid_rows) == 1
+            and placed[(bar, symbol)] == 1
+            and (bar, symbol) not in mixed
+        ):
             reading["fee"] = -paid_rows[0] / reading["notional"] * 10_000.0
         if symbol not in archive:
             archive[symbol] = _archived_bars(root, symbol, interval)
@@ -590,6 +610,7 @@ def _tca(
             "fee": {
                 "model_bps": model["taker_fee_bps"],
                 "booked": _tca_mean(fills, "fee"),
+                **({"by_trade_id": matched} if receipts else {}),
                 "not_yet_read": sum(1 for reading in fills if "fee" not in reading and reading["bar"] > booked_until),
                 "unmatched": len(unbooked) - with_flatten,
                 "flatten_in_window": with_flatten,
@@ -847,6 +868,7 @@ def tca_lines(block: Mapping[str, Any]) -> dict[str, Any]:
         ),
         "手续费（另列，不在滑点里）": (
             f"入账 {_tca_bps(booked)}；成本模型 taker {_fmt_num(fee.get('model_bps'))} bps"
+            + (f"；按成交编号核实 {fee['by_trade_id']} 笔订单" if fee.get("by_trade_id") else "")
             + (f"；{fee['not_yet_read']} 笔下个周期才读到手续费" if fee.get("not_yet_read") else "")
             + (f"；{fee['unmatched']} 笔在 attribution 里对不上唯一一行" if fee.get("unmatched") else "")
             + (

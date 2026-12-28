@@ -33,7 +33,7 @@ portfolio:
   leverage_tiers: [1, 2, 3, 4, 5, 6, 8, 10, 12, 15]
   leverage_hysteresis: 168
   margin_cap: 0.40
-  max_leverage: 5
+  max_leverage: 5  # auto reference (2 / 0.40). The signed pilot limit caps by_vol tiers at <=10.
   margin_buffer: 0.10
   max_participation: 0.02
   # mainnet: D-035 on an all-USDT account (factor 1.0), operator's card 2026-10-19T07:26:40Z.  The

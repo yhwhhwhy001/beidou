@@ -120,6 +120,10 @@ class VenueProbes(Protocol):
         """Read the venue configuration, including symbols without a position."""
         ...
 
+    def entry_capacity(self, count: int) -> bool:
+        """Whether the last exchange request-weight reading permits this batch of entries."""
+        ...
+
     async def has_open_algo_orders(self) -> bool:
         """Read the account's conditional order book separately from ordinary open orders."""
         ...

@@ -40,7 +40,7 @@ def loop_url(env: str = LOOP_URL_ENV) -> str:
     return os.environ.get(env, "").strip()
 
 
-def mainnet_watch_problems(alert_urls: Sequence[str], deadman_url: str) -> list[str]:
+def mainnet_watch_problems(alert_urls: Sequence[str], deadman_url: str, *, personal: bool = False) -> list[str]:
     """What a mainnet loop is missing to be watched; empty when it may start (M7, operator's card「作为硬门」).
 
     Two alert channels, because one URL is a single point of silence (DL-L3), and an off-host dead-man, because
@@ -49,7 +49,16 @@ def mainnet_watch_problems(alert_urls: Sequence[str], deadman_url: str) -> list[
     """
     problems = []
     providers = {urlsplit(url).hostname for url in alert_urls if urlsplit(url).scheme == "https"}
-    if len(providers - {None}) < 2:
+    if personal:
+        for url in alert_urls:
+            parsed = urlsplit(url)
+            if parsed.scheme != "https" or not parsed.hostname or parsed.username is not None:
+                problems.append("personal alert channels must use HTTPS")
+        if not alert_urls:
+            problems.append("a primary alert channel is required")
+        if not deadman_url:
+            return problems
+    elif len(providers - {None}) < 2:
         problems.append("two alert channels are required (alerts.webhook_url and alerts.webhook_url_2)")
     target = urlsplit(deadman_url)
     other = {loop_url(), os.environ.get("BEIDOU_DEADMAN_CHECK_URL", "").strip(), *alert_urls}

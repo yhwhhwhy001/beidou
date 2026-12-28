@@ -35,7 +35,7 @@ portfolio:
   # The daily allowance resets at UTC midnight. Exchange caps and the target margin bound still take priority.
   # To restore the old by_vol policy, set daily changes to 0 and hysteresis to 168.
   leverage_hysteresis: 24
-  leverage_daily_changes: 5
+  leverage_daily_changes: 10
   margin_cap: 0.40            # initial margin at the gross cap stays below 40% of max_gross's denominator (USDT since 2026-09-28; was 100% at a fixed 2x)
   max_leverage: 5             # auto's cap, and by_vol's leverage at sigma_ref
   margin_buffer: 0.10         # keep 10% of the available balance free when scaling risk-adding orders (T-S02)

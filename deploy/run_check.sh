@@ -221,6 +221,9 @@ check_report() {
 check_report
 if [ -f "$HOME/Library/LaunchAgents/com.beidou.live-mainnet.plist" ]; then
   PROFILE=config/live.mainnet.yaml
+  if [ -n "${BEIDOU_MAINNET_RESIDENT_PRINCIPAL_USDT:-}" ]; then
+    PROFILE=config/live.mainnet.equity.yaml
+  fi
   PREFIX=mainnet-
   NOTIFY_LABEL=实盘
   loop_checks

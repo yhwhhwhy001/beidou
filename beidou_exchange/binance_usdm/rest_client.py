@@ -22,10 +22,10 @@ from uuid import uuid4
 
 import httpx
 
-from beidou_exchange.guard import GuardError, WriteGuard, normalize_host
+from beidou_exchange.guard import GuardError, MainnetRelease, WriteGuard, is_risk_reducing, normalize_host
 from beidou_shared.http_retry import MAX_RETRY_BACKOFF_SECONDS, retry_after_seconds
 from beidou_shared.network_evidence import NetworkAttempt
-from beidou_shared.submission import bounded_read, read_deadline, submission_check
+from beidou_shared.submission import bounded_read, monitoring_reads, read_deadline, submission_check
 from beidou_shared.types import OrderOutcomeUnknown, VenueError
 
 logger = logging.getLogger(__name__)
@@ -41,10 +41,9 @@ CLOCK_SKEW_CODE = -1021
 # again; a write is `_ambiguous`.
 BACKEND_TIMEOUT_HTTP = 408
 BACKEND_TIMEOUT_CODE = -1007
-# USDⓈ-M allows 2,400 request weight per minute per IP.  These two thresholds buy VISIBILITY only:
-# nothing here sleeps on them.  A token bucket would change what the live loop does mid-run, and this
-# client has only ever been reactive (429/418 + Retry-After); see docs/ARCHITECTURE.md.
+# Keep a reserve for reconciliation and protection, independently of Retry-After.
 USED_WEIGHT_WARN = 1_800
+ENTRY_WEIGHT_LIMIT = 2_100
 TRANSPORT_FAILURE_WARN = 3
 
 
@@ -62,22 +61,20 @@ class BinanceRestClient:
         trust_env: bool = True,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
-        # docs/MAINNET_READINESS.md §4.2, the hole §4.1 names: `guard` is optional, and without one nothing
-        # checked the host at all.  Now a client with no guard gets the plain allow-list (demo/testnet only,
-        # so it can never reach mainnet), and a client with one must point at the host that guard approved -
-        # a guard built for demo cannot be paired with a mainnet URL.
+        # An unguarded client may only use Demo/testnet. A guarded client must match its approved host.
         host = (urlsplit(rest_url).hostname or "").lower()
         if guard is None:
             normalize_host(rest_url.rstrip("/"))
         elif host != guard.host:
             raise GuardError(f"REST URL host {host!r} is not the host its guard approved ({guard.host!r})")
         self.rest_url = rest_url.rstrip("/")
-        self._api_key = api_key
+        self.account_key_digest = hashlib.sha256(api_key.encode()).hexdigest()
         self._api_secret = api_secret.encode("utf-8")
         self._guard = guard
         self._recv_window = int(recv_window_ms)
         self._max_retries = max_retries
         self._trust_env = trust_env
+        self.local_mock = type(transport) is httpx.MockTransport
         self._client = httpx.AsyncClient(
             base_url=self.rest_url,
             timeout=timeout_seconds,
@@ -85,14 +82,83 @@ class BinanceRestClient:
             headers={"X-MBX-APIKEY": api_key, "User-Agent": "beidou-v5"},
             transport=transport,
         )
+        self._monitor_client: httpx.AsyncClient | None = None
+        self._injected_transport = transport
         self.clock_offset_ms = 0
         self.used_weight = 0
+        self._minute_weight: int | None = None
+        self._weight_minute = -1
+        self._minute_peak = 0
         self.consecutive_transport_failures = 0
         self._weight_warned = False
         self._retry_not_before = 0.0
 
+    def request_meter(self) -> tuple[int, int | None, bool]:
+        """Exchange-adjusted time, current minute high water and active Retry-After."""
+        now = self._timestamp_ms()
+        used = self._minute_weight if self._weight_minute == now // 60000 else None
+        return now, used, time.monotonic() < self._retry_not_before
+
+    async def batch_entry_capacity(self, count: int) -> bool:
+        """Refresh only absent or stale readings. Never retry around a valid quota refusal."""
+        if (
+            self._guard is not None
+            and self._guard.mainnet is not None
+            and (self._minute_weight is None or self._weight_minute != self._timestamp_ms() // 60000)
+        ):
+            try:
+                async with asyncio.timeout(2):
+                    result = await self.get("/fapi/v1/time")
+                if not isinstance(result, dict) or type(result.get("serverTime")) is not int:
+                    logger.warning("mainnet request reserve: invalid clock response")
+                    return False
+            except (TimeoutError, VenueError, httpx.TransportError, ValueError) as exc:
+                logger.warning("mainnet request reserve: weight refresh failed (%s)", type(exc).__name__)
+                return False
+        return self.entry_capacity(count)
+
+    def entry_capacity(self, count: int = 1) -> bool:
+        # A shared IP may consume headroom between observations. Never skip a read to save weight.
+        if self._guard is None or self._guard.mainnet is None:
+            return True
+        weight = self._minute_weight
+        if weight is None or weight < 0:
+            reason = "weight_unknown"
+        elif self._weight_minute != self._timestamp_ms() // 60000:
+            reason = "weight_stale"
+        elif weight >= USED_WEIGHT_WARN:
+            reason = "weight_high"
+        elif weight + count * 100 > ENTRY_WEIGHT_LIMIT:
+            reason = "reserve_exceeded"
+        else:
+            return True
+        logger.warning("mainnet request reserve: %s weight=%s count=%d", reason, weight, count)
+        return False
+
+    @property
+    def mainnet_release(self) -> MainnetRelease | None:
+        return self._guard.mainnet if self._guard is not None else None
+
     async def aclose(self) -> None:
-        await self._client.aclose()
+        try:
+            if self._monitor_client is not None:
+                await self._monitor_client.aclose()
+        finally:
+            await self._client.aclose()
+
+    def _monitor_pool(self) -> httpx.AsyncClient:
+        # Injected test transports own their connections. Never fall through to a live socket.
+        if self._injected_transport is not None or self._client.is_closed:
+            return self._client
+        if self._monitor_client is None:
+            self._monitor_client = httpx.AsyncClient(
+                base_url=self.rest_url,
+                headers=self._client.headers,
+                trust_env=self._trust_env,
+                timeout=self._client.timeout,
+                limits=httpx.Limits(max_keepalive_connections=2, keepalive_expiry=90.0),
+            )
+        return self._monitor_client
 
     # --- clock ------------------------------------------------------------
     async def sync_clock(self) -> int:
@@ -129,13 +195,27 @@ class BinanceRestClient:
         delay = 0.5
         last_error: Exception | None = None
         request_id = uuid4().hex
-        for attempt in range(self._max_retries + 1):
+        # Only the resident monitor may use more of its outer 60 s deadline after
+        # repeated connection failures. Never grant extra HTTP, read or write retries.
+        monitor_get = (
+            method == "GET" and monitoring_reads() and self._guard is not None and self._guard.mainnet is not None
+        )
+        connect_only = monitor_get and self._max_retries > 0
+        attempts = self._max_retries + 1
+        for attempt in range(attempts + (4 if connect_only else 0)):
             if time.monotonic() < self._retry_not_before:
                 raise VenueError("venue Retry-After window is still active", retryable=False)
             check = submission_check.get()
             if mutating:
                 if self._guard is not None:
                     self._guard.authorize(method, path, params)
+                    if (
+                        method == "POST"
+                        and path in {"/fapi/v1/order", "/fapi/v1/batchOrders", "/fapi/v1/algoOrder"}
+                        and not is_risk_reducing(method, path, params)
+                        and not self.entry_capacity()
+                    ):
+                        raise VenueError("mainnet entry deferred for request capacity", retryable=False)
                 if check is not None:
                     check()
             payload = self._sign(params) if signed else {k: v for k, v in params.items() if v is not None}
@@ -143,8 +223,15 @@ class BinanceRestClient:
             with NetworkAttempt(method, self.rest_url, path, attempt + 1, self._trust_env, request_id) as evidence:
                 try:
                     if method == "GET":
-                        response = await self._client.get(
-                            path, params=payload, extensions={"trace": evidence.async_trace}
+                        timeout = self._client.timeout
+                        if monitor_get:
+                            # Limit only connect/TLS. The 60 s monitor deadline and GET retry guards still apply.
+                            timeout = httpx.Timeout(timeout)
+                            timeout.connect = min(4.0, timeout.connect if timeout.connect is not None else 4.0)
+                        # Only the GET socket pool differs. Signing, quota, clock and backoff remain shared.
+                        pool = self._monitor_pool() if monitor_get else self._client
+                        response = await pool.get(
+                            path, params=payload, extensions={"trace": evidence.async_trace}, timeout=timeout
                         )
                     elif method == "DELETE":
                         response = await self._client.delete(
@@ -164,12 +251,14 @@ class BinanceRestClient:
                     evidence.failure(exc)
                     self._note_transport_failure(exc)
                 except httpx.TransportError as exc:
+                    connect_only = False
                     self._note_transport_failure(exc)
                     evidence.failure(exc)
                     if mutating:
                         raise _ambiguous(f"{type(exc).__name__} after sending {method} {path}", params) from exc
                     last_error = exc
                 else:
+                    connect_only = False
                     evidence.response(response.status_code)
                     self.consecutive_transport_failures = 0
                     self._read_rate_headers(response.headers)
@@ -183,7 +272,7 @@ class BinanceRestClient:
                         evidence.failure(outcome.error)
                     retry_after = outcome.retry_after
                     delay = max(delay, outcome.retry_after)
-                if attempt >= self._max_retries:
+                if attempt + 1 >= attempts + (4 if connect_only else 0):
                     break
                 wait = delay + random.uniform(0.0, 0.25)
                 with evidence.backoff(wait, retry_after):
@@ -195,7 +284,7 @@ class BinanceRestClient:
                 delay = min(delay * 2.0, 20.0)
         if isinstance(last_error, VenueError):
             raise last_error
-        raise VenueError(f"{method} {path} failed after {self._max_retries + 1} attempts: {last_error}", retryable=True)
+        raise VenueError(f"{method} {path} failed after {attempt + 1} attempts: {last_error}", retryable=True)
 
     class _Outcome:
         __slots__ = ("data", "error", "resync_clock", "retry_after")
@@ -283,21 +372,29 @@ class BinanceRestClient:
             )
 
     def _read_rate_headers(self, headers: httpx.Headers) -> None:
+        minute = self._timestamp_ms() // 60000
+        try:
+            weight = int(headers["x-mbx-used-weight-1m"])
+        except (KeyError, ValueError):
+            self._minute_weight = None
+        else:
+            if weight < 0:
+                self._minute_weight = None
+            else:
+                self._minute_peak = max(weight, self._minute_peak) if minute == self._weight_minute else weight
+                self._weight_minute = minute
+                self._minute_weight = self._minute_peak
         for key, value in headers.items():
             if key.lower().startswith("x-mbx-used-weight-"):
                 try:
                     self.used_weight = int(value)
                 except ValueError:
                     continue
-                # Edge-triggered on the way up, re-armed on the way down (the venue's window resets every
-                # minute, so a busy cycle crosses at most once).  Warning only: a client walking into the
-                # weight ceiling used to look exactly like an idle one, because this number was recorded
-                # and never read.  What it does NOT do is sleep - see USED_WEIGHT_WARN.
+                # Edge-triggered alert, rearmed on the next low reading.
                 over = self.used_weight >= USED_WEIGHT_WARN
                 if over and not self._weight_warned:
                     logger.warning(
-                        "request weight %d (%s) is past the %d mark; from here the venue answers 429 with "
-                        "Retry-After and this client only backs off after being told",
+                        "request weight %d (%s) is past the %d mark; watch for HTTP 429 and Retry-After",
                         self.used_weight,
                         key,
                         USED_WEIGHT_WARN,
@@ -309,6 +406,8 @@ def _ambiguous(reason: str, params: Mapping[str, Any]) -> OrderOutcomeUnknown:
     """A write that may have executed, named by the client id the caller will query it by."""
     return OrderOutcomeUnknown(
         reason,
-        client_order_id=str(params.get("newClientOrderId") or params.get("origClientOrderId") or ""),
+        client_order_id=str(
+            params.get("newClientOrderId") or params.get("origClientOrderId") or params.get("clientAlgoId") or ""
+        ),
         symbol=str(params.get("symbol", "")),
     )
